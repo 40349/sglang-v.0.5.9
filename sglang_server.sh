@@ -36,6 +36,8 @@
 # alone, from position 0, and reuses that copy rotated into place; the arm's recompute
 # still applies. Unset, a document is computed where it first appears. Either way each
 # marked document is one block. Tagged _iso.
+# DOCS_HEAD=k (with DOCS=isolated) computes the first k tokens of each such document in
+# place and copies the rest. Tagged _h<k>.
 #
 # Knobs:
 #
@@ -99,6 +101,7 @@ TEACHER_FORCE=${TEACHER_FORCE:-}
 METRICS=${METRICS:-}
 DETERMINISTIC=${DETERMINISTIC:-}
 DOCS=${DOCS:-}
+DOCS_HEAD=${DOCS_HEAD:-}
 API_KEY=${API_KEY:-}
 case "$TEACHER_FORCE" in
   ""|1) ;;
@@ -133,6 +136,14 @@ case "$DOCS" in
   ""|isolated) ;;
   *) echo "REFUSING: DOCS='$DOCS'; want isolated or unset"; exit 1 ;;
 esac
+case "$DOCS_HEAD" in
+  "") ;;
+  *[!0-9]*) echo "REFUSING: DOCS_HEAD='$DOCS_HEAD'; want a token count"; exit 1 ;;
+  *) DOCS_HEAD=$((10#$DOCS_HEAD)); [ "$DOCS_HEAD" != 0 ] || DOCS_HEAD= ;;
+esac
+if [ -n "$DOCS_HEAD" ] && [ "$DOCS" != isolated ]; then
+  echo "REFUSING: DOCS_HEAD needs DOCS=isolated"; exit 1
+fi
 if [ -n "$TEACHER_FORCE" ] && [ -z "$API_KEY" ]; then
   echo "REFUSING: TEACHER_FORCE=1 runs code clients send; set API_KEY, e.g. API_KEY=\$(openssl rand -hex 16)"
   exit 1
@@ -153,7 +164,7 @@ for v in SGLANG_DISABLE_SUBCONTEXT SGLANG_SUBCTX_TOPK_RATIO SGLANG_SUBCTX_TOPK_L
          SGLANG_SUBCTX_AUDIT SGLANG_SUBCTX_TRACE SGLANG_SUBCTX_ROTATE_GPU SGLANG_DUMP_TREE \
          SGLANG_SUBCTX_TOPK_TAIL SGLANG_SUBCTX_KV_DEV_OUT SGLANG_SUBCTX_KV_DEV_REF \
          SGLANG_SUBCTX_TOPK_SCORE SGLANG_SUBCTX_ATTN_LAYERS \
-         SGLANG_SUBCTX_DOCS; do
+         SGLANG_SUBCTX_DOCS SGLANG_SUBCTX_DOCS_HEAD; do
   if [ -n "$(printenv "$v")" ]; then
     echo "REFUSING: $v is set in the environment; the arm and the knobs above set it."
     exit 1
@@ -206,7 +217,7 @@ if awk -v rs="$RATIO" 'BEGIN { split(rs, r, ","); exit !(r[1] > 0) }'; then
 fi
 [ -z "$TAIL" ] || TAG=${TAG}_${TAIL}
 [ -z "$SCORE" ] || TAG=${TAG}_${SCORE}${ATTN_LAYERS:+_l${ATTN_LAYERS}}
-TAG=$TAG${DOCS:+_iso}
+TAG=$TAG${DOCS:+_iso}${DOCS_HEAD:+_h$DOCS_HEAD}
 
 if [ "${1:-}" = check ]; then echo "$TAG"; exit 0; fi
 
@@ -262,7 +273,7 @@ esac
 [ -z "${ATTN_LAYERS:-}" ] || export SGLANG_SUBCTX_ATTN_LAYERS=$ATTN_LAYERS
 [ -z "$KV_DEV_OUT" ] || export SGLANG_SUBCTX_KV_DEV_OUT=$KV_DEV_OUT
 [ -z "$KV_DEV_REF" ] || export SGLANG_SUBCTX_KV_DEV_REF=$KV_DEV_REF
-export SGLANG_SUBCTX_DOCS=$DOCS
+export SGLANG_SUBCTX_DOCS=$DOCS SGLANG_SUBCTX_DOCS_HEAD=$DOCS_HEAD
 export SGLANG_SUBCTX_AUDIT=$AUDIT SGLANG_SUBCTX_TRACE=$TRACE \
   SGLANG_SUBCTX_ROTATE_GPU=${ROTATE_GPU:-} SGLANG_DUMP_TREE=${DUMP_TREE:-}
 [ -z "${TOPK_LAYER:-}" ] || export SGLANG_SUBCTX_TOPK_LAYER=$TOPK_LAYER
@@ -277,7 +288,7 @@ NODE_IP=$(hostname -I | awk '{print $1}')
 
 cat <<EOF
 ==========================================
-sglang server -- arm: $ARM${DOCS:+   documents: $DOCS}
+sglang server -- arm: $ARM${DOCS:+   documents: $DOCS}${DOCS_HEAD:+, head $DOCS_HEAD computed in place}
 model:  $MODEL
 backend:$BACKEND   audit: ${AUDIT:-off}   ctxlen: $CTXLEN   chunked prefill: ${CHUNKED_PREFILL:-default}   kv splits: ${KV_SPLITS:-default}
 node:   $(hostname)  ip: $NODE_IP

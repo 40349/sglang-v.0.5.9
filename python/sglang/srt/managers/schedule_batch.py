@@ -1289,6 +1289,8 @@ class Req(ReqDllmMixin):
         docs = self.doc_spans if subctx_config.DOCS_ISOLATED else None
         doc_starts = [a for a, _ in docs] if docs else None
         doc_runs = set()
+        # Document run -> its head tokens computed in place (DOCS_HEAD).
+        doc_head = {}
         # Runs end before a logprob request's logprob start (`token_ids` stops there).
         with host_timer.record("scan_index"):
             found_runs = (
@@ -1305,17 +1307,22 @@ class Req(ReqDllmMixin):
                 if on_doc < 0:
                     continue
                 start, end = max(found.start, exact), min(found.end, limit)
+                trimmed = 0
+                if on_doc:
+                    trimmed = max(0, found.start + subctx_config.DOCS_HEAD - start)
+                    start += trimmed
                 if end - start < index.min_chunk_tokens:
                     continue
                 run = SubContextMatch(start, end, found.chunk_id)
                 head[run] = start - found.start
                 if on_doc:
                     doc_runs.add(run)
+                    doc_head[run] = trimmed
                 candidates.append(run)
 
         moved = rotated = discarded = 0
         fell_back = fell_back_tokens = 0
-        doc_alone = 0
+        doc_alone = doc_heads = 0
         located = []
         with host_timer.record("scan_locate"):
             for run in index.select(candidates):
@@ -1369,6 +1376,7 @@ class Req(ReqDllmMixin):
                     rotated += run.length
                 if run in doc_runs:
                     doc_alone += run.length
+                    doc_heads += doc_head[run]
                 runs.append((run.start, run.end, dst))
                 nodes.append(node)
         self.sub_context_match_nodes = nodes or None
@@ -1393,7 +1401,7 @@ class Req(ReqDllmMixin):
                 moved += rotated
                 runs = []
                 rotated = 0
-                doc_alone = 0
+                doc_alone = doc_heads = 0
 
         self.sub_context_moved = moved
         self.sub_context_rotated = rotated
@@ -1416,6 +1424,7 @@ class Req(ReqDllmMixin):
                 fell_back_tokens,
                 doc_past,
                 doc_alone,
+                doc_heads,
             )
         )
 

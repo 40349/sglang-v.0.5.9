@@ -775,11 +775,12 @@ class TestDocuments(unittest.TestCase):
     LEAD = list(range(3000, 3032))
 
     def setUp(self):
-        self._saved = subctx_config.DOCS_ISOLATED
+        self._saved = (subctx_config.DOCS_ISOLATED, subctx_config.DOCS_HEAD)
         subctx_config.DOCS_ISOLATED = False
+        subctx_config.DOCS_HEAD = 0
 
     def tearDown(self):
-        subctx_config.DOCS_ISOLATED = self._saved
+        subctx_config.DOCS_ISOLATED, subctx_config.DOCS_HEAD = self._saved
 
     def _cache(self):
         cache, pool, allocator = make_cache(rotator=FakeRotator())
@@ -908,13 +909,95 @@ class TestDocuments(unittest.TestCase):
         self.addCleanup(main.release_sub_context_rotated_slots, cache)
         self.addCleanup(main.release_sub_context_match_locks, cache)
         # MORE was never computed alone: computed in place.
-        self.assertEqual(main.sub_context_tally[6:], (48 + 40, 48))
+        self.assertEqual(main.sub_context_tally[6:], (48 + 40, 48, 0))
         main.count_sub_context_match(cache.sub_context_index)
         self.assertIn(
             "isolated documents: 88 tokens past the prefix, 48 reused alone, 40 computed "
             "in place",
             cache.sub_context_index.report(),
         )
+
+    def test_isolated_document_heads_are_computed_in_place(self):
+        subctx_config.DOCS_ISOLATED = True
+        subctx_config.DOCS_HEAD = 2
+        cache, pool, _ = self._cache()
+        self._run(cache, pool, self._req("d", [self.DOC], doc_block=True), 100)
+        main = self._req(
+            "m", [self.HEAD_A, self.DOC, self.TAIL], docs=[[40, 88]], req_pool_idx=1
+        )
+        main.init_next_round_input(cache)
+        self.addCleanup(main.release_sub_context_rotated_slots, cache)
+        self.addCleanup(main.release_sub_context_match_locks, cache)
+        self.assertEqual([(s, e) for s, e, _ in main.sub_context_layout], [(42, 88)])
+        src, _dst, delta = cache.kv_rotator.calls[-1]
+        self.assertEqual((src, delta), (list(range(102, 148)), 40))
+        self.assertEqual(
+            main.sub_context_fresh_positions(), list(range(42)) + list(range(88, 128))
+        )
+        self.assertEqual(main.sub_context_tally[6:], (48, 46, 2))
+        main.count_sub_context_match(cache.sub_context_index)
+        self.assertIn(
+            "isolated documents: 48 tokens past the prefix, 46 reused alone, 2 computed "
+            "in place (2 of them document heads)",
+            cache.sub_context_index.report(),
+        )
+
+    def test_isolated_document_head_in_the_prefix_is_not_trimmed_again(self):
+        subctx_config.DOCS_ISOLATED = True
+        subctx_config.DOCS_HEAD = 2
+        cache, pool, _ = self._cache()
+        self._run(cache, pool, self._req("r1", [self.HEAD_A + self.DOC[:10] + self.LEAD]), 100)
+        self._run(
+            cache, pool, self._req("d", [self.DOC], doc_block=True, req_pool_idx=1), 300
+        )
+        main = self._req(
+            "m", [self.HEAD_A, self.DOC, self.TAIL], docs=[[40, 88]], req_pool_idx=2
+        )
+        main.init_next_round_input(cache)
+        self.addCleanup(main.release_sub_context_rotated_slots, cache)
+        self.addCleanup(main.release_sub_context_match_locks, cache)
+        self.assertEqual(
+            [(s, e) for s, e, _ in main.sub_context_layout], [(0, 50), (50, 88)]
+        )
+        src, _dst, delta = cache.kv_rotator.calls[-1]
+        self.assertEqual((src, delta), (list(range(310, 348)), 40))
+        self.assertEqual(main.sub_context_tally[6:], (38, 38, 0))
+
+    def test_isolated_document_head_cut_by_the_prefix_computes_the_rest(self):
+        subctx_config.DOCS_ISOLATED = True
+        subctx_config.DOCS_HEAD = 2
+        cache, pool, _ = self._cache()
+        self._run(cache, pool, self._req("r1", [self.HEAD_A + self.DOC[:1] + self.LEAD]), 100)
+        self._run(
+            cache, pool, self._req("d", [self.DOC], doc_block=True, req_pool_idx=1), 300
+        )
+        main = self._req(
+            "m", [self.HEAD_A, self.DOC, self.TAIL], docs=[[40, 88]], req_pool_idx=2
+        )
+        main.init_next_round_input(cache)
+        self.addCleanup(main.release_sub_context_rotated_slots, cache)
+        self.addCleanup(main.release_sub_context_match_locks, cache)
+        self.assertEqual(
+            [(s, e) for s, e, _ in main.sub_context_layout], [(0, 41), (42, 88)]
+        )
+        src, _dst, delta = cache.kv_rotator.calls[-1]
+        self.assertEqual((src, delta), (list(range(302, 348)), 40))
+        self.assertEqual(main.sub_context_fresh_positions(), [41] + list(range(88, 128)))
+        self.assertEqual(main.sub_context_tally[6:], (47, 46, 1))
+
+    def test_isolated_document_too_short_after_its_head_is_computed_in_place(self):
+        subctx_config.DOCS_ISOLATED = True
+        subctx_config.DOCS_HEAD = 17
+        cache, pool, _ = self._cache()
+        self._run(cache, pool, self._req("d", [self.DOC], doc_block=True), 100)
+        main = self._req(
+            "m", [self.HEAD_A, self.DOC, self.TAIL], docs=[[40, 88]], req_pool_idx=1
+        )
+        main.init_next_round_input(cache)
+        self.addCleanup(main.release_sub_context_rotated_slots, cache)
+        self.addCleanup(main.release_sub_context_match_locks, cache)
+        self.assertIsNone(main.sub_context_layout, "31 tokens left, under the 32 minimum")
+        self.assertEqual(main.sub_context_tally[6:], (48, 0, 0))
 
     def test_a_document_ending_the_prompt_is_not_cut_again(self):
         cache, pool, _ = self._cache()
