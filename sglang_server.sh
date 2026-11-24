@@ -34,6 +34,8 @@
 # alone, from position 0, and reuses that copy rotated into place; the arm's recompute
 # still applies. Unset, a document is computed where it first appears. Either way each
 # marked document is one block. Tagged _iso.
+# DOCS_HEAD=k (with DOCS=isolated) computes the first k tokens of each such document in
+# place and copies the rest. Tagged _h<k>.
 #
 # relay takes its layers after `@`: relay@1,3,18 is L_start 1, L_det 3, L_end 18.
 # relay@profile recomputes every reused token on every layer and writes per-layer
@@ -94,6 +96,7 @@ TRACE=${TRACE:-}
 TEACHER_FORCE=${TEACHER_FORCE:-}
 METRICS=${METRICS:-}
 DOCS=${DOCS:-}
+DOCS_HEAD=${DOCS_HEAD:-}
 API_KEY=${API_KEY:-}
 case "$TEACHER_FORCE" in
   ""|1) ;;
@@ -107,6 +110,14 @@ case "$DOCS" in
   ""|isolated) ;;
   *) echo "REFUSING: DOCS='$DOCS'; want isolated or unset"; exit 1 ;;
 esac
+case "$DOCS_HEAD" in
+  "") ;;
+  *[!0-9]*) echo "REFUSING: DOCS_HEAD='$DOCS_HEAD'; want a token count"; exit 1 ;;
+  *) DOCS_HEAD=$((10#$DOCS_HEAD)); [ "$DOCS_HEAD" != 0 ] || DOCS_HEAD= ;;
+esac
+if [ -n "$DOCS_HEAD" ] && [ "$DOCS" != isolated ]; then
+  echo "REFUSING: DOCS_HEAD needs DOCS=isolated"; exit 1
+fi
 if [ -n "$TEACHER_FORCE" ] && [ -z "$API_KEY" ]; then
   echo "REFUSING: TEACHER_FORCE=1 runs code clients send; set API_KEY, e.g. API_KEY=\$(openssl rand -hex 16)"
   exit 1
@@ -128,7 +139,7 @@ for v in SGLANG_DISABLE_SUBCONTEXT SGLANG_SUBCTX_TOPK_RATIO SGLANG_SUBCTX_TOPK_L
          SGLANG_SUBCTX_RELAY_LAYERS SGLANG_SUBCTX_RELAY_PROFILE SGLANG_SUBCTX_RELAY_TAU_DEV \
          SGLANG_SUBCTX_RELAY_TAU_INF SGLANG_SUBCTX_RELAY_SUFFIX SGLANG_SUBCTX_RELAY_PREFILL_HIDDEN \
          SGLANG_SUBCTX_AUDIT SGLANG_SUBCTX_TRACE SGLANG_SUBCTX_ROTATE_GPU SGLANG_DUMP_TREE \
-         SGLANG_SUBCTX_DOCS; do
+         SGLANG_SUBCTX_DOCS SGLANG_SUBCTX_DOCS_HEAD; do
   if [ -n "$(printenv "$v")" ]; then
     echo "REFUSING: $v is set in the environment; the arm and the knobs above set it."
     exit 1
@@ -184,7 +195,7 @@ if [ "$NAME" = relay ]; then
   TAG=$TAG${RELAY_TAU_DEV:+_dev$RELAY_TAU_DEV}${RELAY_TAU_INF:+_inf$RELAY_TAU_INF}
   TAG=$TAG${RELAY_SUFFIX:+_suf$RELAY_SUFFIX}${PREFILL_HIDDEN:+_ph}
 fi
-TAG=$TAG${DOCS:+_iso}
+TAG=$TAG${DOCS:+_iso}${DOCS_HEAD:+_h$DOCS_HEAD}
 
 if [ "${1:-}" = check ]; then echo "$TAG"; exit 0; fi
 
@@ -243,7 +254,7 @@ esac
 [ -z "${RELAY_TAU_DEV:-}" ] || export SGLANG_SUBCTX_RELAY_TAU_DEV=$RELAY_TAU_DEV
 [ -z "${RELAY_TAU_INF:-}" ] || export SGLANG_SUBCTX_RELAY_TAU_INF=$RELAY_TAU_INF
 [ -z "${RELAY_SUFFIX:-}" ] || export SGLANG_SUBCTX_RELAY_SUFFIX=$RELAY_SUFFIX
-export SGLANG_SUBCTX_DOCS=$DOCS
+export SGLANG_SUBCTX_DOCS=$DOCS SGLANG_SUBCTX_DOCS_HEAD=$DOCS_HEAD
 export SGLANG_SUBCTX_AUDIT=$AUDIT SGLANG_SUBCTX_TRACE=$TRACE \
   SGLANG_SUBCTX_ROTATE_GPU=${ROTATE_GPU:-} SGLANG_DUMP_TREE=${DUMP_TREE:-}
 [ -z "${TOPK_LAYER:-}" ] || export SGLANG_SUBCTX_TOPK_LAYER=$TOPK_LAYER
@@ -258,7 +269,7 @@ NODE_IP=$(hostname -I | awk '{print $1}')
 
 cat <<EOF
 ==========================================
-sglang server -- arm: $ARM${DOCS:+   documents: $DOCS}
+sglang server -- arm: $ARM${DOCS:+   documents: $DOCS}${DOCS_HEAD:+, head $DOCS_HEAD computed in place}
 model:  $MODEL
 backend:$BACKEND   audit: ${AUDIT:-off}   ctxlen: $CTXLEN   chunked prefill: ${CHUNKED_PREFILL:-default}   kv splits: ${KV_SPLITS:-default}
 node:   $(hostname)  ip: $NODE_IP

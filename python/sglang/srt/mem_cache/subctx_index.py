@@ -305,6 +305,7 @@ class SubContextIndex:
         # from the copy computed alone; the rest were computed in place.
         self.doc_tokens = 0
         self.doc_alone_tokens = 0
+        self.doc_head_tokens = 0
 
     def report(self) -> str:
         """One-line summary of the tallies."""
@@ -328,6 +329,11 @@ class SubContextIndex:
                 f" | isolated documents: {self.doc_tokens} tokens past the prefix, "
                 f"{self.doc_alone_tokens} reused alone, "
                 f"{self.doc_tokens - self.doc_alone_tokens} computed in place"
+                + (
+                    f" ({self.doc_head_tokens} of them document heads)"
+                    if self.doc_head_tokens
+                    else ""
+                )
                 if self.doc_tokens
                 else ""
             )
@@ -343,6 +349,7 @@ class SubContextIndex:
         fell_back_tokens: int,
         doc_tokens: int = 0,
         doc_alone_tokens: int = 0,
+        doc_head_tokens: int = 0,
     ) -> None:
         """Add one admitted request's match to the live tallies."""
         self.prompt_tokens += prompt
@@ -353,6 +360,7 @@ class SubContextIndex:
         self.fell_back_tokens += fell_back_tokens
         self.doc_tokens += doc_tokens
         self.doc_alone_tokens += doc_alone_tokens
+        self.doc_head_tokens += doc_head_tokens
 
     def __len__(self) -> int:
         return sum(len(s.chunks) for s in self._scopes.values())

@@ -618,6 +618,7 @@ async def server_info():
             "cdc_target": subctx_config.CDC_TARGET_TOKENS,
             "cdc_max": subctx_config.CDC_MAX_TOKENS,
             "docs": "isolated" if subctx_config.DOCS_ISOLATED else "in_context",
+            "docs_head": subctx_config.DOCS_HEAD,
             "topk_ratios": list(subctx_config.TOPK_RATIOS),
             "topk_layer": subctx_config.TOPK_LAYER,
             "relay_layers": (

@@ -53,6 +53,7 @@ from sglang.srt.mem_cache.subctx_index import (
 )
 from sglang.srt.utils.subctx_config import (
     DISABLE_SUBCONTEXT,
+    DOCS_HEAD,
     DOCS_ISOLATED,
     MIN_CHUNK_TOKENS,
 )
@@ -845,7 +846,7 @@ class TokenizerManager(TokenizerCommunicatorMixin, TokenizerManagerMultiItemMixi
         spans, seen = [], set()
         for a, b in doc_spans:
             key = tuple(input_ids[a:b])
-            if b - a >= shortest and key not in seen:
+            if b - a - DOCS_HEAD >= shortest and key not in seen:
                 seen.add(key)
                 spans.append((a, b))
         results = await asyncio.gather(

@@ -7,6 +7,7 @@ Read once from env vars at import. Only the plain device-side radix tree with
 from __future__ import annotations
 
 import os
+import re
 from typing import Optional
 
 # Baseline arm: chat requests carry no split and take the stock radix path. Unset, the
@@ -56,6 +57,15 @@ _DOCS_ENV = os.environ.get("SGLANG_SUBCTX_DOCS", "")
 if _DOCS_ENV not in ("", "isolated"):
     raise ValueError(f"SGLANG_SUBCTX_DOCS={_DOCS_ENV!r}; want 'isolated' or unset")
 DOCS_ISOLATED = _DOCS_ENV == "isolated"
+
+# With isolated documents: the first DOCS_HEAD tokens of each document reused alone are
+# computed in place, the rest copied.
+_DOCS_HEAD_ENV = os.environ.get("SGLANG_SUBCTX_DOCS_HEAD", "")
+if _DOCS_HEAD_ENV and not re.fullmatch(r"[0-9]+", _DOCS_HEAD_ENV):
+    raise ValueError(f"SGLANG_SUBCTX_DOCS_HEAD={_DOCS_HEAD_ENV!r}; want a token count")
+DOCS_HEAD = int(_DOCS_HEAD_ENV or 0)
+if DOCS_HEAD and not DOCS_ISOLATED:
+    raise ValueError("SGLANG_SUBCTX_DOCS_HEAD needs SGLANG_SUBCTX_DOCS=isolated")
 
 # Fractions of the reused tokens to recompute, picked by how far their key moved, one per
 # scored layer ("0.3,0.2,0.15"): the i-th is taken at layer TOPK_LAYER + i from the tokens
