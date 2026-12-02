@@ -15,6 +15,12 @@ Checked through ``ModelRunner.forward_subctx_blend`` on a small attention model:
   rewritten on every layer it ran,
 - with two scored layers, the second picks by its own deviation among the first's picks.
 
+Checked for SGLANG_SUBCTX_TOPK_TAIL and the K/V records (subctx_kv_dev):
+
+- the forced rows are the last N of each position-contiguous reused run, or of the last,
+  and are kept on top of the top scorers; the recomputed positions are recorded,
+- a record holds the request's K/V, or its squared distance from a reference record.
+
 Usage:
     python test_subctx_blend.py
     python -m pytest test_subctx_blend.py -v
@@ -27,8 +33,10 @@ register_cuda_ci(est_time=5, suite="stage-b-test-small-1-gpu")
 register_amd_ci(est_time=5, suite="stage-b-test-small-1-gpu-amd")
 
 import math
+import tempfile
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 import torch
 
@@ -36,6 +44,7 @@ from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.mem_cache.subctx_blend import build_plan
 from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.utils import subctx_config, subctx_kv_dev
 
 NUM_LAYERS = 5
 NUM_HEADS = 2
@@ -64,6 +73,9 @@ class FakeKVPool:
 
     def get_key_buffer(self, layer_id):
         return self.k_buffer[layer_id]
+
+    def get_value_buffer(self, layer_id):
+        return self.v_buffer[layer_id]
 
     def set_kv_buffer(self, layer_id, loc, k, v):
         self.k_buffer[layer_id][loc] = k
@@ -245,7 +257,14 @@ class Scenario:
     """
 
     def __init__(
-        self, reqs, ratios, check_layer, deviation=stale, seed=0, logprob_starts=None
+        self,
+        reqs,
+        ratios,
+        check_layer,
+        deviation=stale,
+        seed=0,
+        logprob_starts=None,
+        record_reqs=False,
     ):
         self.model = ToyModel(seed)
         self.reqs = reqs
@@ -270,7 +289,9 @@ class Scenario:
                         slot
                     ].clone()
 
-        self.plan = build_plan(self.batch, out_cache_loc, list(ratios), check_layer)
+        self.plan = build_plan(
+            self.batch, out_cache_loc, list(ratios), check_layer, record_reqs=record_reqs
+        )
         starts = [r.sub_context_probe_start() for r in reqs]
         ids = [t for r, s in zip(reqs, starts) for t in r.fill_ids[s:]]
         positions = [p for r, s in zip(reqs, starts) for p in range(s, len(r.fill_ids))]
@@ -521,6 +542,121 @@ class TestForward(unittest.TestCase):
             cursor += sc.plan.lens()[i]
             self.assertEqual(int(sc.fb.positions[cursor - 1]), len(req.fill_ids) - 1)
         self.assertEqual(sc.fb.positions.numel(), sum(sc.plan.lens()))
+
+
+def tail(n, last_only=False):
+    return mock.patch.multiple(
+        subctx_config, TOPK_TAIL_TOKENS=n, TOPK_TAIL_LAST_ONLY=last_only
+    )
+
+
+class TestTail(unittest.TestCase):
+    def test_forced_rows_are_the_last_of_each_contiguous_run(self):
+        # [4, 20) and [20, 28) touch: one run of 24 reused positions; [40, 50) another.
+        req = make_req(60, [(4, 20, 500), (20, 28, 516), (40, 50, 600)])
+        self.assertEqual(req.sub_context_forced_rows(), [])
+        with tail(3):
+            self.assertEqual(req.sub_context_forced_rows(), [21, 22, 23, 31, 32, 33])
+            self.assertEqual(req.sub_context_topk_counts([0.25]), [8 + 6])
+        with tail(3, last_only=True):
+            self.assertEqual(req.sub_context_forced_rows(), [31, 32, 33])
+        with tail(30):
+            self.assertEqual(req.sub_context_forced_rows(), list(range(34)))
+            self.assertEqual(req.sub_context_topk_counts([0.25]), [34])
+
+    def test_the_exact_prefix_run_is_never_forced(self):
+        req = make_req(40, [(0, 12, 100), (20, 36, 500)], exact=12)
+        with tail(4):
+            self.assertEqual(req.sub_context_forced_rows(), [12, 13, 14, 15])
+
+    def test_forced_rows_are_kept_whatever_their_score_and_recorded(self):
+        first = make_req(16, [(2, 10, 500)], req_pool_idx=0)
+        second = make_req(32, [(4, 12, 600), (14, 22, 620)], req_pool_idx=1)
+        batch, fresh_loc = lay_out([first, second], first_slot=700)
+        with tail(2):
+            plan = build_plan(batch, fresh_loc, [0.25], 1, record_reqs=True)
+        self.assertEqual(plan.keep_counts, [[2 + 2, 4 + 4]])
+        plan.start()
+        n = plan.reused_rows.numel()
+        # Scores fall with the index: each request's first reused rows score highest.
+        fresh = (n - torch.arange(n, dtype=torch.float32))[:, None, None]
+        fresh = fresh.expand(n, NUM_HEADS, HEAD_DIM).clone()
+        plan.select(torch.zeros(n, NUM_HEADS, HEAD_DIM), fresh)
+        plan.record_recomputed()
+        self.assertEqual(first.subctx_kv_dev_recomputed, [2, 3, 8, 9])
+        self.assertEqual(second.subctx_kv_dev_recomputed, [4, 5, 6, 7, 10, 11, 20, 21])
+
+    def test_forced_rows_run_every_layer_through_the_forward(self):
+        req = make_req(48, [(0, 4, 100), (8, 24, 500), (30, 44, 530)], exact=4)
+        with tail(3):
+            sc = Scenario([req], [0.25], 1, record_reqs=True)
+        last = {p for _rid, p in sc.running[NUM_LAYERS - 1]}
+        self.assertTrue({21, 22, 23, 41, 42, 43} <= last)
+        self.assertEqual(len(last), int(30 * 0.25) + 6)
+        self.assertEqual(req.subctx_kv_dev_recomputed, sorted(last))
+        for p in (21, 41):
+            for layer in range(2, NUM_LAYERS):
+                self.assertFalse(
+                    torch.equal(
+                        sc.kv.k_buffer[layer][sc.slot(req, p)],
+                        sc.stale_k[(req.rid, p, layer)],
+                    )
+                )
+
+
+class TestKVDevRecord(unittest.TestCase):
+    def setUp(self):
+        self.pool = FakeKVPool()
+        self.pool.start_layer, self.pool.layer_num = 0, NUM_LAYERS
+        gen = torch.Generator().manual_seed(0)
+        for layer in range(NUM_LAYERS):
+            self.pool.k_buffer[layer].normal_(generator=gen)
+            self.pool.v_buffer[layer].normal_(generator=gen)
+        self.r2t = FakeReqToTokenPool()
+        self.tree = SimpleNamespace(
+            req_to_token_pool=self.r2t,
+            token_to_kv_pool_allocator=SimpleNamespace(get_kvcache=lambda: self.pool),
+        )
+
+    def finished(self, ids, slot0, pool_idx, n_output=0):
+        req = make_plain_req(len(ids) - n_output, slot0, 0, pool_idx, ids=ids[: len(ids) - n_output])
+        req.output_ids = list(ids[len(ids) - n_output :]) + [999]
+        req.kv_committed_len = len(ids)
+        self.r2t.req_to_token[pool_idx, : len(ids)] = torch.arange(slot0, slot0 + len(ids))
+        subctx_kv_dev.note_layout([req])
+        return req
+
+    def test_reference_then_distance(self):
+        out = tempfile.mkdtemp()
+        ids = list(range(1, 41))
+        with mock.patch.multiple(subctx_config, KV_DEV_OUT=out, KV_DEV_REF=""), \
+                mock.patch.object(subctx_kv_dev, "_seq", iter(range(100))):
+            subctx_kv_dev.record(self.finished(ids, 0, 0), self.tree)
+        ref = torch.load(f"{out}/00000.pt")
+        self.assertEqual(ref["ids"], ids)
+        self.assertTrue(torch.equal(ref["k"][2], self.pool.k_buffer[2][:40]))
+
+        # A shorter request on other slots: same KV but row 5 of layer 3, ids diverging at 30.
+        ids2 = ids[:30] + [77, 78]
+        for layer in range(NUM_LAYERS):
+            self.pool.k_buffer[layer][100:130] = self.pool.k_buffer[layer][0:30]
+            self.pool.v_buffer[layer][100:130] = self.pool.v_buffer[layer][0:30]
+        self.pool.k_buffer[3][105] += 0.5
+        req = self.finished(ids2, 100, 1, n_output=2)
+        with mock.patch.multiple(subctx_config, KV_DEV_OUT=out, KV_DEV_REF=f"{out}/00000.pt"), \
+                mock.patch.object(subctx_kv_dev, "_seq", iter(range(1, 100))), \
+                mock.patch.object(subctx_kv_dev, "_ref", None):
+            subctx_kv_dev.record(req, self.tree)
+        rec = torch.load(f"{out}/00001.pt")
+        self.assertEqual(rec["match"], 30)
+        self.assertEqual(rec["ids"], ids2)
+        self.assertEqual(tuple(rec["dk"].shape), (NUM_LAYERS, 30))
+        expect = torch.zeros(NUM_LAYERS, 30)
+        expect[3, 5] = 0.25 * NUM_HEADS * HEAD_DIM
+        torch.testing.assert_close(rec["dk"], expect, rtol=0, atol=1e-6)
+        torch.testing.assert_close(rec["dv"], torch.zeros(NUM_LAYERS, 30), rtol=0, atol=0)
+        self.assertEqual(rec["reused"], [])
+        self.assertEqual(rec["exact"], 0)
 
 
 if __name__ == "__main__":

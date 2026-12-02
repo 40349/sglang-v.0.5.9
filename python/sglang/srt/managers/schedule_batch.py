@@ -1166,12 +1166,35 @@ class Req(ReqDllmMixin):
             for _ in range(end - start)
         ]
 
+    def sub_context_forced_rows(self) -> List[int]:
+        """Indices into ``sub_context_reused_positions`` recomputed whatever their
+        score: the last ``TOPK_TAIL_TOKENS`` of every position-contiguous run of them,
+        or of the last run only (``TOPK_TAIL_LAST_ONLY``). Ascending.
+        """
+        n_tail = subctx_config.TOPK_TAIL_TOKENS
+        if not n_tail:
+            return []
+        # [first index, end index) into the reused positions of each contiguous run.
+        runs: List[List[int]] = []
+        cursor, prev_end = 0, None
+        for start, end, _slots, _ours in self._scored_runs():
+            if runs and start == prev_end:
+                runs[-1][1] += end - start
+            else:
+                runs.append([cursor, cursor + end - start])
+            cursor += end - start
+            prev_end = end
+        if subctx_config.TOPK_TAIL_LAST_ONLY:
+            runs = runs[-1:]
+        return [i for s, e in runs for i in range(max(s, e - n_tail), e)]
+
     def sub_context_topk_counts(self, ratios: List[float]) -> List[int]:
         """Per scored layer, the reused tokens this pass keeps recomputing after it:
-        that layer's ratio of the scored ones.
+        that layer's ratio of the scored ones, plus the forced ones.
         """
         n_reused = sum(end - start for start, end, _s, _o in self._scored_runs())
-        return [min(n_reused, int(n_reused * r)) for r in ratios]
+        n_forced = len(self.sub_context_forced_rows())
+        return [min(n_reused, int(n_reused * r) + n_forced) for r in ratios]
 
     def sub_context_forward_rows(self) -> int:
         """Rows the prefill forward runs: from ``sub_context_probe_start`` on when

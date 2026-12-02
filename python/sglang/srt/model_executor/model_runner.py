@@ -2367,6 +2367,7 @@ class ModelRunner(ModelRunnerKVCacheMixin):
             self._set_extend_lens(forward_batch, plan.lens())
             self.attn_backend.init_forward_metadata(forward_batch)
             start = layer + 1
+        plan.record_recomputed()
 
         # The logits processor reads the logprob start against the rows left.
         if logprob_tails is not None:

@@ -7,6 +7,7 @@ Read once from env vars at import. Only the plain device-side radix tree with
 from __future__ import annotations
 
 import os
+import re
 from typing import Optional
 
 # Baseline arm: chat requests carry no split and take the stock radix path. Unset, the
@@ -63,6 +64,25 @@ except ValueError:
 # First layer whose fresh and cached keys are compared. At layer 0 every score is 0.
 TOPK_LAYER = int(os.environ.get("SGLANG_SUBCTX_TOPK_LAYER", "1"))
 
+# Reused tokens recomputed on top of the top-k picks, counted back from the end of a
+# position-contiguous run of reused tokens: "tailN" the last N of every run, "lastN" the
+# last N of the run nearest the prompt end. Empty: none.
+TOPK_TAIL = os.environ.get("SGLANG_SUBCTX_TOPK_TAIL", "")
+_tail = re.fullmatch(r"(tail|last)([1-9][0-9]*)", TOPK_TAIL)
+if TOPK_TAIL and _tail is None:
+    raise ValueError(
+        f"SGLANG_SUBCTX_TOPK_TAIL={TOPK_TAIL!r}; want tailN or lastN, e.g. tail10"
+    )
+TOPK_TAIL_TOKENS = int(_tail.group(2)) if _tail else 0
+TOPK_TAIL_LAST_ONLY = bool(_tail) and _tail.group(1) == "last"
+
+# Per-request K/V records: every request that finishes writes one file into KV_DEV_OUT.
+# Without KV_DEV_REF the file holds the request's token ids and K/V at every layer; with
+# KV_DEV_REF (a file of that kind) it holds, per layer and row, the squared distance of the
+# request's K and V from the reference's, and the request's reused and recomputed positions.
+KV_DEV_OUT = os.environ.get("SGLANG_SUBCTX_KV_DEV_OUT", "")
+KV_DEV_REF = os.environ.get("SGLANG_SUBCTX_KV_DEV_REF", "")
+
 
 def topk_active() -> bool:
     """Whether any reused token is recomputed."""
@@ -93,6 +113,18 @@ if TOPK_RATIOS[0] > 0.0 and DISABLE_SUBCONTEXT:
 
 if TOPK_LAYER < 0:
     raise ValueError(f"SGLANG_SUBCTX_TOPK_LAYER={TOPK_LAYER}; want a layer index")
+
+if TOPK_TAIL and not 0.0 < TOPK_RATIOS[0] < 1.0:
+    raise ValueError(
+        f"SGLANG_SUBCTX_TOPK_TAIL={TOPK_TAIL!r} adds to the top-k picks; want a "
+        f"SGLANG_SUBCTX_TOPK_RATIO in (0, 1), not {TOPK_RATIOS[0]}"
+    )
+
+if KV_DEV_REF and not KV_DEV_OUT:
+    raise ValueError(
+        "SGLANG_SUBCTX_KV_DEV_REF is compared against in the records written to "
+        "SGLANG_SUBCTX_KV_DEV_OUT; set that too"
+    )
 
 if TOPK_LAYER == 0 and 0.0 < TOPK_RATIOS[0] < 1.0:
     raise ValueError(

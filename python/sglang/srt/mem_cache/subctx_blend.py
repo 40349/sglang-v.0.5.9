@@ -13,6 +13,7 @@ positions is made on the device.
 
 from __future__ import annotations
 
+import bisect
 from dataclasses import dataclass
 from typing import List, Optional
 
@@ -57,6 +58,12 @@ class BlendPlan:
     fresh_rows: torch.Tensor
     reused_rows: torch.Tensor
     reused_ptr: List[int]
+
+    # Per row of ``reused_rows``: kept at every scored layer whatever its score. None:
+    # no such row.
+    forced: Optional[torch.Tensor] = None
+    # The batch's requests, given only when ``record_recomputed`` is to run.
+    reqs: Optional[list] = None
 
     # Rows still running, ascending, and the reused ones among them as indices into
     # ``reused_rows``, grouped per request. Set by ``start``.
@@ -108,6 +115,8 @@ class BlendPlan:
             hi = lo + SCORE_CHUNK_ROWS
             diff = fresh[lo:hi].float() - cached[lo:hi].float()
             score[lo:hi] = diff.square_().flatten(1).sum(dim=1)
+        if self.forced is not None:
+            score[self.forced[self.reused]] = float("inf")
 
         kept: List[torch.Tensor] = []
         lo = 0
@@ -129,17 +138,34 @@ class BlendPlan:
         self.stage += 1
         return keep_rows
 
+    def record_recomputed(self) -> None:
+        """Set ``subctx_kv_dev_recomputed`` of each request in ``reqs`` to the positions
+        of the reused rows still running, ascending. A no-op without ``reqs``.
+        """
+        if self.reqs is None:
+            return
+        kept = self.reused.tolist()
+        rows = self.reused_rows[self.reused].tolist()
+        lo = 0
+        for i, req in enumerate(self.reqs):
+            hi = bisect.bisect_left(kept, self.reused_ptr[i + 1], lo)
+            shift = self.probe_starts[i] - self.row_offsets[i]
+            req.subctx_kv_dev_recomputed = [r + shift for r in rows[lo:hi]]
+            lo = hi
+
 
 def build_plan(
     batch,
     out_cache_loc: torch.Tensor,
     ratios: List[float],
     check_layer: int,
+    record_reqs: bool = False,
 ) -> BlendPlan:
     """Build the plan for one extend batch.
 
     ``out_cache_loc`` holds the fresh tokens' slots. ``ratios`` gives one scored layer
-    each, from ``check_layer`` on.
+    each, from ``check_layer`` on. ``record_reqs`` gives the plan the batch's requests
+    for ``record_recomputed``.
     """
     device = out_cache_loc.device
 
@@ -153,6 +179,7 @@ def build_plan(
     fresh_rows_parts: List[torch.Tensor] = []
     reused_rows_parts: List[torch.Tensor] = []
     reused_ptr: List[int] = [0]
+    forced_parts: List[int] = []
 
     row_cursor = 0
     fresh_cursor = 0
@@ -196,8 +223,14 @@ def build_plan(
         probe_loc_parts.append(loc)
         for counts, n in zip(keep_counts, req.sub_context_topk_counts(ratios)):
             counts.append(n)
+        forced_parts.extend(reused_ptr[-1] + j for j in req.sub_context_forced_rows())
         reused_ptr.append(reused_ptr[-1] + len(reused))
         row_cursor += rows
+
+    forced = None
+    if forced_parts:
+        forced = torch.zeros(reused_ptr[-1], dtype=torch.bool, device=device)
+        forced[_to_device(forced_parts, device)] = True
 
     empty = torch.empty(0, dtype=torch.int64, device=device)
     return BlendPlan(
@@ -211,4 +244,6 @@ def build_plan(
         fresh_rows=torch.cat(fresh_rows_parts) if fresh_rows_parts else empty,
         reused_rows=torch.cat(reused_rows_parts) if reused_rows_parts else empty,
         reused_ptr=reused_ptr,
+        forced=forced,
+        reqs=list(batch.reqs) if record_reqs else None,
     )

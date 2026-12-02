@@ -57,7 +57,7 @@ export REASONING_PARSER=${REASONING_PARSER-}
 # Refuses sglang_server.sh's teacher-forced settings in the environment.
 case "${1:-}" in
   record|toggle)
-    for v in API_KEY TEACHER_FORCE; do
+    for v in API_KEY TEACHER_FORCE KV_DEV_OUT KV_DEV_REF; do
       if [ -n "$(printenv "$v")" ]; then
         echo "REFUSING: $v is set; it is for tf_kl.py's servers, and this script's servers" \
              "and clients run without it. unset $v first."

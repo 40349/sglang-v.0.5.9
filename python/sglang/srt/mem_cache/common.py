@@ -414,6 +414,13 @@ def alloc_for_extend(
             extend_num_tokens=batch.extend_num_tokens,
         )
 
+    from sglang.srt.utils import subctx_config
+
+    if subctx_config.KV_DEV_OUT:
+        from sglang.srt.utils.subctx_kv_dev import note_layout
+
+        note_layout(batch.reqs)
+
     # Write to req_to_token_pool
     if batch.subctx_fresh_positions is not None:
         write_cache_indices_sparse(
@@ -431,7 +438,11 @@ def alloc_for_extend(
             from sglang.srt.utils.subctx_config import TOPK_LAYER, TOPK_RATIOS
 
             batch.subctx_blend_plan = build_plan(
-                batch, out_cache_loc, list(TOPK_RATIOS), TOPK_LAYER
+                batch,
+                out_cache_loc,
+                list(TOPK_RATIOS),
+                TOPK_LAYER,
+                record_reqs=bool(subctx_config.KV_DEV_OUT),
             )
         return out_cache_loc, req_pool_indices_device, req_pool_indices
 
@@ -536,6 +547,13 @@ def release_kv_cache(req: Req, tree_cache: BasePrefixCache, is_insert: bool = Tr
             )
             req.mamba_pool_idx = None
         return
+
+    from sglang.srt.utils import subctx_config
+
+    if subctx_config.KV_DEV_OUT and req.finished():
+        from sglang.srt.utils.subctx_kv_dev import record
+
+        record(req, tree_cache)
 
     tree_cache.cache_finished_req(req, is_insert=is_insert)
 

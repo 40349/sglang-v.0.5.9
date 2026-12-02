@@ -25,7 +25,9 @@
 # cdc takes a recompute ratio after `@`: cdc@0.15 recomputes 15% of the tokens it
 # reuses, chosen at layer TOPK_LAYER. Several ratios score consecutive layers from
 # TOPK_LAYER on, each picking from what the previous one kept: cdc@0.3,0.2,0.15. The arm
-# is the only place a ratio is set.
+# is the only place a ratio is set. After the ratio, +tailN also recomputes the last N
+# reused tokens of every position-contiguous run of them, +lastN those of the run nearest
+# the prompt end: cdc@0.15+tail10, cdc@0.15+last512.
 #
 # Knobs:
 #
@@ -43,6 +45,9 @@
 #                     output does not depend on the requests batched with it; slower, timings
 #                     not comparable with runs without it
 #   AUDIT TRACE ROTATE_GPU DUMP_TREE                  diagnostics; timings then unusable
+#   KV_DEV_OUT=DIR    every finished request writes its K/V at every layer to DIR/<n>.pt;
+#   KV_DEV_REF=FILE   with KV_DEV_OUT: instead, its K/V distance from FILE (such a record),
+#                     per layer and row (python/sglang/srt/utils/subctx_kv_dev.py)
 #   SERVER_LOG CAPTURE FWD_TRACE STAGE                output paths; empty turns one off
 #   TEACHER_FORCE=1   accepts custom logit processors (code a client sends, run in the
 #                     server) and turns overlap scheduling off; for tf_kl.py's runs
@@ -63,6 +68,8 @@ REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 WORK_DIR=${WORK_DIR:-$(dirname "$REPO")}
 
 ARM=${ARM:?set ARM=off, cdc or cdc@ratio}
+KV_DEV_OUT=${KV_DEV_OUT:-}
+KV_DEV_REF=${KV_DEV_REF:-}
 MODEL=${MODEL:-Qwen/Qwen3-Coder-30B-A3B-Instruct}
 CTXLEN=${CTXLEN:-81920}
 PORT=${PORT:-8000}
@@ -104,6 +111,14 @@ if [ -n "$DETERMINISTIC" ] && [ "$BACKEND" = triton ] && [ "$CHUNKED_PREFILL" !=
        "CHUNKED_PREFILL=8192 (or -1)"
   exit 1
 fi
+if [ -n "$KV_DEV_OUT$KV_DEV_REF" ] && [ -z "$TEACHER_FORCE" ]; then
+  echo "REFUSING: KV_DEV_OUT / KV_DEV_REF read a request's KV when it finishes; set TEACHER_FORCE=1 (no overlap scheduling)"
+  exit 1
+fi
+if [ -n "$KV_DEV_OUT" ] && [ -n "$(ls -A "$KV_DEV_OUT" 2>/dev/null)" ]; then
+  echo "REFUSING: KV_DEV_OUT=$KV_DEV_OUT is not empty; records are numbered from 00000 at every start"
+  exit 1
+fi
 if [ -n "$TEACHER_FORCE" ] && [ -z "$API_KEY" ]; then
   echo "REFUSING: TEACHER_FORCE=1 runs code clients send; set API_KEY, e.g. API_KEY=\$(openssl rand -hex 16)"
   exit 1
@@ -121,21 +136,31 @@ for v in "TOPK_RATIO|write the ratio into the arm, e.g. ARM=cdc@0.15" \
 done
 for v in SGLANG_DISABLE_SUBCONTEXT SGLANG_SUBCTX_TOPK_RATIO SGLANG_SUBCTX_TOPK_LAYER \
          SGLANG_SUBCTX_CDC_TARGET SGLANG_SUBCTX_MIN_CHUNK SGLANG_SUBCTX_CDC_MAX \
-         SGLANG_SUBCTX_AUDIT SGLANG_SUBCTX_TRACE SGLANG_SUBCTX_ROTATE_GPU SGLANG_DUMP_TREE; do
+         SGLANG_SUBCTX_AUDIT SGLANG_SUBCTX_TRACE SGLANG_SUBCTX_ROTATE_GPU SGLANG_DUMP_TREE \
+         SGLANG_SUBCTX_TOPK_TAIL SGLANG_SUBCTX_KV_DEV_OUT SGLANG_SUBCTX_KV_DEV_REF; do
   if [ -n "$(printenv "$v")" ]; then
     echo "REFUSING: $v is set in the environment; the arm and the knobs above set it."
     exit 1
   fi
 done
 
-NAME=${ARM%%@*}
+BASE=${ARM%%+*}
+TAIL=
+case "$ARM" in *+) echo "REFUSING: ARM=$ARM: nothing after +"; exit 1 ;; *+*) TAIL=${ARM#*+} ;; esac
+NAME=${BASE%%@*}
 RATIO=0
-case "$ARM" in *@*) RATIO=${ARM#*@} ;; esac
+case "$BASE" in *@*) RATIO=${BASE#*@} ;; esac
 case "$NAME" in
   off|cdc) ;;
   *) echo "REFUSING: unknown ARM='$ARM'; want off, cdc or cdc@ratio"; exit 1 ;;
 esac
-if [ "$ARM" != "$NAME" ]; then
+if [ -n "$TAIL" ]; then
+  [[ "$TAIL" =~ ^(tail|last)[1-9][0-9]*$ ]] && awk -v rs="$RATIO" \
+      'BEGIN { split(rs, r, ","); exit !(r[1] > 0 && r[1] < 1) }' || {
+    echo "REFUSING: ARM=$ARM: want cdc@ratio+tailN or cdc@ratio+lastN, ratio in (0, 1)"
+    exit 1; }
+fi
+if [ "$BASE" != "$NAME" ]; then
   [ "$NAME" = cdc ] || { echo "REFUSING: ARM=$ARM: only cdc takes a ratio"; exit 1; }
   awk -v rs="$RATIO" 'BEGIN { n = split(rs, r, ","); for (i = 1; i <= n; i++) {
       if (!(r[i] ~ /^[0-9]*\.?[0-9]+$/ && r[i] >= 0 && r[i] <= 1)) exit 1
@@ -148,6 +173,7 @@ if awk -v rs="$RATIO" 'BEGIN { split(rs, r, ","); exit !(r[1] > 0) }'; then
   TAG=${NAME}_r$(awk -v rs="$RATIO" 'BEGIN { n = split(rs, r, ",")
     for (i = 1; i <= n; i++) printf "%s%02d", (i > 1 ? "-" : ""), int(r[i] * 100 + 0.5) }')
 fi
+[ -z "$TAIL" ] || TAG=${TAG}_${TAIL}
 
 if [ "${1:-}" = check ]; then echo "$TAG"; exit 0; fi
 
@@ -198,6 +224,9 @@ case "$NAME" in
   off) SGLANG_DISABLE_SUBCONTEXT=1 ;;
   cdc) SGLANG_SUBCTX_TOPK_RATIO=$RATIO ;;
 esac
+[ -z "$TAIL" ] || export SGLANG_SUBCTX_TOPK_TAIL=$TAIL
+[ -z "$KV_DEV_OUT" ] || export SGLANG_SUBCTX_KV_DEV_OUT=$KV_DEV_OUT
+[ -z "$KV_DEV_REF" ] || export SGLANG_SUBCTX_KV_DEV_REF=$KV_DEV_REF
 export SGLANG_SUBCTX_AUDIT=$AUDIT SGLANG_SUBCTX_TRACE=$TRACE \
   SGLANG_SUBCTX_ROTATE_GPU=${ROTATE_GPU:-} SGLANG_DUMP_TREE=${DUMP_TREE:-}
 [ -z "${TOPK_LAYER:-}" ] || export SGLANG_SUBCTX_TOPK_LAYER=$TOPK_LAYER
@@ -221,7 +250,8 @@ log:    $SERVER_LOG
 capture:${CAPTURE:- off}${METRICS:+
 metrics: on (/metrics)}${DETERMINISTIC:+
 deterministic inference: on (batch-invariant kernels; timings not comparable)}${TEACHER_FORCE:+
-teacher-forced requests: on (custom logit processors, no overlap scheduling)}${API_KEY:+
+teacher-forced requests: on (custom logit processors, no overlap scheduling)}${KV_DEV_OUT:+
+K/V records: $KV_DEV_OUT${KV_DEV_REF:+ (distance from $KV_DEV_REF)}}${API_KEY:+
 api key: set}
 ==========================================
 EOF
