@@ -15,6 +15,14 @@ Checked through ``ModelRunner.forward_subctx_blend`` on a small attention model:
   rewritten on every layer it ran,
 - with two scored layers, the second picks by its own deviation among the first's picks.
 
+Checked for SGLANG_SUBCTX_TOPK_SCORE (attention ranking):
+
+- the score of each reused row is the toy model's own attention from the computed rows
+  (or the last N of them) in a pass that kept no reused row, per the formula,
+- the first pass leaves nothing behind: the KV and output equal a prefill handed the
+  same scores, and the top scorers are the ones recomputed; at ratio 1.0 it is a full
+  prefill.
+
 Checked for SGLANG_SUBCTX_TOPK_TAIL and the K/V records (subctx_kv_dev):
 
 - the forced rows are the last N of each position-contiguous reused run, or of the last,
@@ -33,6 +41,7 @@ register_cuda_ci(est_time=5, suite="stage-b-test-small-1-gpu")
 register_amd_ci(est_time=5, suite="stage-b-test-small-1-gpu-amd")
 
 import math
+import re
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -101,6 +110,8 @@ class ToyModel:
         self.wk = [rand(HIDDEN, HIDDEN, scale=w) for _ in range(NUM_LAYERS)]
         self.wv = [rand(HIDDEN, HIDDEN, scale=w) for _ in range(NUM_LAYERS)]
         self.wo = [rand(HIDDEN, HIDDEN, scale=w) for _ in range(NUM_LAYERS)]
+        # When a dict: per layer, (request, query positions, attention) of each pass.
+        self.att_log = None
 
     def layer(self, i, positions, hidden, fb, residual):
         residual = hidden if residual is None else hidden + residual
@@ -109,6 +120,9 @@ class ToyModel:
         v = (residual @ self.wv[i]).view(-1, NUM_HEADS, HEAD_DIM)
         pool = fb.token_to_kv_pool
         pool.set_kv_buffer(i, fb.out_cache_loc, k, v)
+        score = getattr(fb, "subctx_attn_score", None)
+        if score is not None:
+            score.add(i, q, HEAD_DIM**-0.5)
 
         # Row counts and query positions as the attention metadata last saw them.
         meta = fb.attn_metadata
@@ -123,6 +137,8 @@ class ToyModel:
             att = torch.einsum("qhd,khd->hqk", q[row : row + n], keys) / HEAD_DIM**0.5
             visible = torch.arange(len(slots))[None, :] <= qp[:, None]
             att = att.masked_fill(~visible[None], -math.inf).softmax(-1)
+            if self.att_log is not None:
+                self.att_log.setdefault(i, []).append((b, qp.clone(), att.clone()))
             out[row : row + n] = torch.einsum("hqk,khd->qhd", att, values)
             row += n
         return torch.tanh(out.reshape(-1, HIDDEN) @ self.wo[i]), residual
@@ -150,6 +166,8 @@ def init_attn_metadata(fb):
 
 class FakeRunner:
     forward_subctx_blend = ModelRunner.forward_subctx_blend
+    _subctx_blend_probe = ModelRunner._subctx_blend_probe
+    _subctx_attn_score = ModelRunner._subctx_attn_score
     _set_extend_lens = ModelRunner._set_extend_lens
 
     def __init__(self, model):
@@ -265,12 +283,16 @@ class Scenario:
         seed=0,
         logprob_starts=None,
         record_reqs=False,
+        record_att=False,
+        external_score=None,
     ):
         self.model = ToyModel(seed)
         self.reqs = reqs
         self.batch, out_cache_loc = lay_out(reqs)
         self.kv = FakeKVPool()
         self.refs = [reference(self.model, r.fill_ids) for r in reqs]
+        if record_att:
+            self.model.att_log = {}
         self.stale_k = {}
         for req, (keys, values, _out) in zip(reqs, self.refs):
             row = self.batch.req_to_token_pool.req_to_token[req.req_pool_idx]
@@ -292,6 +314,7 @@ class Scenario:
         self.plan = build_plan(
             self.batch, out_cache_loc, list(ratios), check_layer, record_reqs=record_reqs
         )
+        self.plan.external_score = external_score
         starts = [r.sub_context_probe_start() for r in reqs]
         ids = [t for r, s in zip(reqs, starts) for t in r.fill_ids[s:]]
         positions = [p for r, s in zip(reqs, starts) for p in range(s, len(r.fill_ids))]
@@ -602,6 +625,107 @@ class TestTail(unittest.TestCase):
                         sc.stale_k[(req.rid, p, layer)],
                     )
                 )
+
+
+def attn(spec, layers=None):
+    """SGLANG_SUBCTX_TOPK_SCORE=spec, SGLANG_SUBCTX_ATTN_LAYERS=layers."""
+    readers = re.fullmatch(r"attn([1-9][0-9]*)?", spec).group(1)
+    return mock.patch.multiple(
+        subctx_config,
+        TOPK_SCORE=spec,
+        ATTN_READERS=int(readers or 0),
+        _attn_layers=re.fullmatch(r"([0-9]+)-([0-9]+)", layers) if layers else None,
+    )
+
+
+def attn_batch():
+    """Two chained requests: reused runs past an exact prefix, computed rows between."""
+    return [
+        make_req(48, [(0, 4, 100), (8, 24, 500), (30, 44, 530)], exact=4),
+        make_req(
+            40, [(6, 18, 300), (22, 34, 330)], req_pool_idx=1, ids=range(101, 141)
+        ),
+    ]
+
+
+class TestAttnScore(unittest.TestCase):
+    def expected(self, layers, readers):
+        """Per (rid, reused position): the score from the toy's own attention in a
+        prefill that keeps no reused row past layer 1."""
+        sc = Scenario(attn_batch(), [0.0], 1, record_att=True)
+        want = {}
+        for layer in layers:
+            for b, qp, att in sc.model.att_log[layer]:
+                req = sc.reqs[b]
+                take = att[:, -readers:] if readers else att
+                norm = take.mean(0).square().sum(0).sqrt()
+                for p in req.sub_context_reused_positions():
+                    key = (req.rid, p)
+                    want[key] = want.get(key, 0.0) + float(norm[p]) / len(layers)
+        return want
+
+    def got(self, sc):
+        plan = sc.plan
+        return {
+            sc.position_of(int(row)): float(plan.external_score[j])
+            for j, row in enumerate(plan.reused_rows)
+        }
+
+    def check_score(self, spec, layers, readers):
+        with attn(spec, layers):
+            sc = Scenario(attn_batch(), [0.25], 1)
+        want = self.expected(
+            range(int(layers.split("-")[0]), int(layers.split("-")[1]) + 1), readers
+        )
+        got = self.got(sc)
+        self.assertEqual(set(got), set(want))
+        # The score is stored in fp32.
+        for key in want:
+            self.assertTrue(math.isclose(got[key], want[key], rel_tol=1e-6), key)
+        self.assertTrue(any(v > 0 for v in got.values()))
+        return sc
+
+    def test_score_is_the_attention_of_every_computed_row(self):
+        self.check_score("attn", "2-3", 0)
+
+    def test_score_is_the_attention_of_the_last_computed_rows(self):
+        self.check_score("attn3", "3-3", 3)
+
+    def test_the_top_scorers_are_recomputed_and_the_first_pass_leaves_nothing(self):
+        with attn("attn", "2-3"):
+            sc = Scenario(attn_batch(), [0.25], 1)
+        got = self.got(sc)
+        last = sc.running[NUM_LAYERS - 1]
+        for req, keep in zip(sc.reqs, sc.plan.keep_counts[0]):
+            mine = sorted(
+                (k for k in got if k[0] == req.rid), key=lambda k: -got[k]
+            )
+            self.assertEqual({k for k in last if k[0] == req.rid}, set(mine[:keep]))
+        handed = Scenario(
+            attn_batch(), [0.25], 1, external_score=sc.plan.external_score.clone()
+        )
+        self.assertEqual(handed.running[NUM_LAYERS - 1], last)
+        for layer in range(NUM_LAYERS):
+            torch.testing.assert_close(
+                sc.kv.k_buffer[layer], handed.kv.k_buffer[layer], rtol=0, atol=0,
+                equal_nan=True,
+            )
+            torch.testing.assert_close(
+                sc.kv.v_buffer[layer], handed.kv.v_buffer[layer], rtol=0, atol=0,
+                equal_nan=True,
+            )
+        torch.testing.assert_close(sc.out, handed.out, rtol=0, atol=0)
+        self.assertEqual(sc.fb.positions.tolist(), handed.fb.positions.tolist())
+
+    def test_ratio_one_is_a_full_prefill(self):
+        with attn("attn"):
+            sc = Scenario(attn_batch(), [1.0], 1)
+        TestForward.assert_matches_full_prefill(self, sc)
+
+    def test_default_layers_sit_at_infoflowkv_depth(self):
+        self.assertEqual(list(subctx_config.attn_score_layers(48)), [26, 27, 28, 29, 30])
+        self.assertEqual(list(subctx_config.attn_score_layers(40)), [22, 23, 24, 25])
+        self.assertEqual(list(subctx_config.attn_score_layers(36)), [20, 21, 22, 23])
 
 
 class TestKVDevRecord(unittest.TestCase):

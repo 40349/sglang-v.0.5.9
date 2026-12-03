@@ -778,8 +778,11 @@ class Scheduler(
         """
         from sglang.srt.mem_cache.subctx_index import SubContextIndex
         from sglang.srt.utils.subctx_config import (
+            ATTN_READERS,
             MIN_CHUNK_TOKENS,
             TOPK_RATIOS,
+            TOPK_SCORE,
+            attn_score_layers,
             sparse_prefill_unsupported_reason,
             topk_active,
             topk_check_layers,
@@ -814,6 +817,16 @@ class Scheduler(
         self.tree_cache.sub_context_index = SubContextIndex(
             min_chunk_tokens=MIN_CHUNK_TOKENS
         )
+        ranking = ""
+        if TOPK_SCORE:
+            score_layers = attn_score_layers(
+                self.tp_worker.model_runner.model_config.num_hidden_layers
+            )
+            readers = f"the last {ATTN_READERS}" if ATTN_READERS else "all"
+            ranking = (
+                f", ranked by the attention of {readers} computed tokens at layers "
+                f"{score_layers[0]}-{score_layers[-1]}"
+            )
         logger.info(
             "Sub-context index ENABLED (min chunk %d tokens, requests stored as prefix "
             "chains)%s",
@@ -824,6 +837,7 @@ class Scheduler(
                     f"{r:.0%} kept at layer {layer}"
                     for r, layer in zip(TOPK_RATIOS, topk_check_layers())
                 )
+                + ranking
                 if topk_active()
                 else ""
             ),

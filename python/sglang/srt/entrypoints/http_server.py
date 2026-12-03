@@ -620,6 +620,8 @@ async def server_info():
             "topk_ratios": list(subctx_config.TOPK_RATIOS),
             "topk_layer": subctx_config.TOPK_LAYER,
             "topk_tail": subctx_config.TOPK_TAIL,
+            "topk_score": subctx_config.TOPK_SCORE,
+            "attn_layers": subctx_config.ATTN_LAYERS,
             "kv_dev_out": subctx_config.KV_DEV_OUT,
             "kv_dev_ref": subctx_config.KV_DEV_REF,
             # With `pid`, tells a stale server from the one just started.

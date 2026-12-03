@@ -76,6 +76,30 @@ if TOPK_TAIL and _tail is None:
 TOPK_TAIL_TOKENS = int(_tail.group(2)) if _tail else 0
 TOPK_TAIL_LAST_ONLY = bool(_tail) and _tail.group(1) == "last"
 
+# What the reused tokens are ranked by. Empty: how far their key moved at TOPK_LAYER.
+# "attn": the attention the request's computed tokens give them, "attnN": that of its
+# last N computed tokens; per score layer the head-mean attention weight, L2 norm over
+# those tokens, then the mean over the score layers (InfoFlowKV's score). It is read
+# from a first pass that recomputes no reused token past TOPK_LAYER and stops after
+# the last score layer; the prefill then runs again, recomputing the top-ranked ones.
+TOPK_SCORE = os.environ.get("SGLANG_SUBCTX_TOPK_SCORE", "")
+_score = re.fullmatch(r"attn([1-9][0-9]*)?", TOPK_SCORE)
+if TOPK_SCORE and _score is None:
+    raise ValueError(
+        f"SGLANG_SUBCTX_TOPK_SCORE={TOPK_SCORE!r}; want attn or attnN, e.g. attn16"
+    )
+# Computed tokens whose attention is read, counted back from the prompt end; 0: all.
+ATTN_READERS = int(_score.group(1) or 0) if _score else 0
+
+# Score layers of TOPK_SCORE, "first-last" inclusive. Empty: the layers at the relative
+# depth of InfoFlowKV's 22-25 of 40 (``attn_score_layers``).
+ATTN_LAYERS = os.environ.get("SGLANG_SUBCTX_ATTN_LAYERS", "")
+_attn_layers = re.fullmatch(r"([0-9]+)-([0-9]+)", ATTN_LAYERS)
+if ATTN_LAYERS and (_attn_layers is None or int(_attn_layers.group(1)) > int(_attn_layers.group(2))):
+    raise ValueError(
+        f"SGLANG_SUBCTX_ATTN_LAYERS={ATTN_LAYERS!r}; want first-last, e.g. 26-30"
+    )
+
 # Per-request K/V records: every request that finishes writes one file into KV_DEV_OUT.
 # Without KV_DEV_REF the file holds the request's token ids and K/V at every layer; with
 # KV_DEV_REF (a file of that kind) it holds, per layer and row, the squared distance of the
@@ -92,6 +116,14 @@ def topk_active() -> bool:
 def topk_check_layers() -> range:
     """The scored layers, one per ratio in ``TOPK_RATIOS``."""
     return range(TOPK_LAYER, TOPK_LAYER + len(TOPK_RATIOS))
+
+
+def attn_score_layers(num_layers: int) -> range:
+    """The layers ``TOPK_SCORE`` reads attention at: ``ATTN_LAYERS``, or by default
+    those at the relative depth 22/40 to 25/40 of ``num_layers``."""
+    if _attn_layers is not None:
+        return range(int(_attn_layers.group(1)), int(_attn_layers.group(2)) + 1)
+    return range(int(num_layers * 22 / 40 + 0.5), int(num_layers * 25 / 40 + 0.5) + 1)
 
 
 if not all(0.0 <= r <= 1.0 for r in TOPK_RATIOS):
@@ -118,6 +150,17 @@ if TOPK_TAIL and not 0.0 < TOPK_RATIOS[0] < 1.0:
     raise ValueError(
         f"SGLANG_SUBCTX_TOPK_TAIL={TOPK_TAIL!r} adds to the top-k picks; want a "
         f"SGLANG_SUBCTX_TOPK_RATIO in (0, 1), not {TOPK_RATIOS[0]}"
+    )
+
+if TOPK_SCORE and (len(TOPK_RATIOS) != 1 or not TOPK_RATIOS[0] > 0.0):
+    raise ValueError(
+        f"SGLANG_SUBCTX_TOPK_SCORE={TOPK_SCORE!r} ranks the reused tokens once; want one "
+        f"SGLANG_SUBCTX_TOPK_RATIO in (0, 1], not {_TOPK_RATIO_ENV!r}"
+    )
+
+if ATTN_LAYERS and not TOPK_SCORE:
+    raise ValueError(
+        "SGLANG_SUBCTX_ATTN_LAYERS sets the layers SGLANG_SUBCTX_TOPK_SCORE reads; set that too"
     )
 
 if KV_DEV_REF and not KV_DEV_OUT:
@@ -285,6 +328,28 @@ def topk_unsupported_reason(model_runner) -> Optional[str]:
             f"scores up to layer {last}, which leaves no layer after it to recompute "
             f"({num_layers} layers)"
         )
+
+    if TOPK_SCORE:
+        from sglang.srt.layers.radix_attention import RadixAttention
+
+        score = attn_score_layers(num_layers)
+        if score[0] <= last or score[-1] >= num_layers - 1:
+            return (
+                f"SGLANG_SUBCTX_TOPK_SCORE reads attention at layers {score[0]}-"
+                f"{score[-1]}, which must lie after the scored layer {last} and before "
+                f"the last layer ({num_layers} layers)"
+            )
+        found = {
+            m.layer_id
+            for m in model_runner.model.modules()
+            if isinstance(m, RadixAttention)
+        }
+        missing = [layer for layer in score if layer not in found]
+        if missing:
+            return (
+                f"SGLANG_SUBCTX_TOPK_SCORE reads the queries of the attention modules of "
+                f"layers {missing}, and {type(model_runner.model).__name__} has none"
+            )
 
     if args.pp_size > 1:
         return (

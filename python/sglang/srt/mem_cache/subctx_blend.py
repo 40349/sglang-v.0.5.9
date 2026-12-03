@@ -22,6 +22,9 @@ import torch
 # Rows scored per step, bounding the fp32 temporaries.
 SCORE_CHUNK_ROWS = 8192
 
+# Attention weights held per step of ``AttnScore.add``, bounding its temporaries.
+ATTN_CHUNK_WEIGHTS = 1 << 27
+
 
 def _to_device(values: List[int], device) -> torch.Tensor:
     """``values`` as an int64 tensor on ``device``, copied without a host sync."""
@@ -59,9 +62,17 @@ class BlendPlan:
     reused_rows: torch.Tensor
     reused_ptr: List[int]
 
+    # Per request: its row in ``req_to_token``, its length (positions 0 .. length - 1)
+    # and its rid.
+    req_pool_indices: Optional[List[int]] = None
+    seq_lens: Optional[List[int]] = None
+    rids: Optional[List[str]] = None
+
     # Per row of ``reused_rows``: kept at every scored layer whatever its score. None:
     # no such row.
     forced: Optional[torch.Tensor] = None
+    # Per row of ``reused_rows``: the score ``select`` ranks by instead of the key change.
+    external_score: Optional[torch.Tensor] = None
     # The batch's requests, given only when ``record_recomputed`` is to run.
     reqs: Optional[list] = None
 
@@ -107,14 +118,18 @@ class BlendPlan:
 
         ``cached`` and ``fresh`` are this layer's keys of the reused rows still running,
         before and after the layer wrote them. The score is ``sum((fresh - cached) ** 2)``
-        over heads and dims. The returned indices address the rows that ran this layer.
+        over heads and dims, or ``external_score`` when set. The returned indices address
+        the rows that ran this layer.
         """
         keep_counts = self.keep_counts[self.stage]
-        score = torch.empty(fresh.shape[0], dtype=torch.float32, device=fresh.device)
-        for lo in range(0, fresh.shape[0], SCORE_CHUNK_ROWS):
-            hi = lo + SCORE_CHUNK_ROWS
-            diff = fresh[lo:hi].float() - cached[lo:hi].float()
-            score[lo:hi] = diff.square_().flatten(1).sum(dim=1)
+        if self.external_score is not None:
+            score = self.external_score[self.reused].clone()
+        else:
+            score = torch.empty(fresh.shape[0], dtype=torch.float32, device=fresh.device)
+            for lo in range(0, fresh.shape[0], SCORE_CHUNK_ROWS):
+                hi = lo + SCORE_CHUNK_ROWS
+                diff = fresh[lo:hi].float() - cached[lo:hi].float()
+                score[lo:hi] = diff.square_().flatten(1).sum(dim=1)
         if self.forced is not None:
             score[self.forced[self.reused]] = float("inf")
 
@@ -244,6 +259,107 @@ def build_plan(
         fresh_rows=torch.cat(fresh_rows_parts) if fresh_rows_parts else empty,
         reused_rows=torch.cat(reused_rows_parts) if reused_rows_parts else empty,
         reused_ptr=reused_ptr,
+        req_pool_indices=[req.req_pool_idx for req in batch.reqs],
+        seq_lens=[len(req.fill_ids) for req in batch.reqs],
+        rids=[req.rid for req in batch.reqs],
         forced=forced,
         reqs=list(batch.reqs) if record_reqs else None,
     )
+
+
+class AttnScore:
+    """Per reused row of a plan: the attention the request's computed rows give it.
+
+    Per score layer, the attention weight of each reader row on the row's position,
+    averaged over heads, then the L2 norm over the reader rows; ``score`` holds the mean
+    over the score layers. The readers are the computed rows of the request, or its last
+    ``readers`` of them. ``add`` is fed each score layer's queries while only computed
+    rows run, i.e. after a scored layer kept no reused row.
+    """
+
+    def __init__(
+        self,
+        plan: BlendPlan,
+        req_to_token: torch.Tensor,
+        key_buffer,
+        layers: List[int],
+        readers: int,
+    ):
+        self.plan = plan
+        self.req_to_token = req_to_token
+        self.key_buffer = key_buffer
+        self.layers = set(layers)
+        self.num_layers = len(self.layers)
+        self.readers = readers
+        self.score = torch.zeros(
+            plan.reused_rows.numel(),
+            dtype=torch.float32,
+            device=plan.probe_cache_loc.device,
+        )
+        # Per request: the reader rows of the last layer added.
+        self.reader_counts = [0] * plan.batch_size
+
+    def add(self, layer_id: int, q: torch.Tensor, scaling: float) -> None:
+        """Add score layer ``layer_id``. ``q`` [rows, heads, dim] holds the post-RoPE
+        queries of the rows running, ``plan.rows``; this layer's keys of every position
+        are in the pool. Other layers are ignored."""
+        if layer_id not in self.layers:
+            return
+        plan = self.plan
+        assert plan.reused.numel() == 0, "attention is read while reused rows still run"
+        keys_all = self.key_buffer(layer_id)
+        dtype = torch.promote_types(q.dtype, torch.float32)
+        row = 0
+        for i, n in enumerate(plan.lens()):
+            lo, hi = plan.reused_ptr[i], plan.reused_ptr[i + 1]
+            n_read = min(n, self.readers) if self.readers else n
+            first = row + n - n_read
+            row += n
+            if hi == lo or n_read == 0:
+                continue
+            self.reader_counts[i] = n_read
+            seq_len = plan.seq_lens[i]
+            slots = self.req_to_token[plan.req_pool_indices[i], :seq_len].long()
+            k = keys_all[slots].to(dtype)
+            hkv = k.shape[1]
+            qr = q[first : first + n_read].to(dtype)
+            heads = qr.shape[1]
+            qr = qr.reshape(n_read, hkv, heads // hkv, qr.shape[-1])
+            shift = plan.probe_starts[i] - plan.row_offsets[i]
+            qpos = plan.rows[first : first + n_read] + shift
+            keypos = torch.arange(seq_len, device=k.device)
+            sq = torch.zeros(seq_len, dtype=dtype, device=k.device)
+            step = max(1, ATTN_CHUNK_WEIGHTS // (heads * seq_len))
+            for a in range(0, n_read, step):
+                s = torch.einsum("nkgd,lkd->kgnl", qr[a : a + step], k) * scaling
+                s.masked_fill_(keypos[None, :] > qpos[a : a + step, None], float("-inf"))
+                w = torch.softmax(s, dim=-1).mean(dim=(0, 1))
+                sq += w.square().sum(dim=0)
+                del s, w
+            reused_pos = plan.reused_rows[lo:hi] + shift
+            self.score[lo:hi] += sq[reused_pos].sqrt().float() / self.num_layers
+
+
+def attach_attn_score(model, score: AttnScore) -> list:
+    """Forward hooks on ``model``'s attention modules of the score layers that pass
+    their queries to ``score.add``; remove them when done. None on a model without
+    such modules."""
+    from sglang.srt.layers.radix_attention import RadixAttention
+
+    if not isinstance(model, torch.nn.Module):
+        return []
+    hooks = []
+    for module in model.modules():
+        if isinstance(module, RadixAttention) and module.layer_id in score.layers:
+            assert not module.logit_cap, "the attention score ignores logit capping"
+
+            def hook(mod, args, kwargs, _output):
+                q = args[0] if args else kwargs["q"]
+                score.add(
+                    mod.layer_id,
+                    q.reshape(q.shape[0], mod.tp_q_head_num, mod.qk_head_dim),
+                    mod.scaling,
+                )
+
+            hooks.append(module.register_forward_hook(hook, with_kwargs=True))
+    return hooks

@@ -281,6 +281,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     subctx_sparse: bool = False
     # Selective recompute plan; the forward is then cut down at each scored layer.
     subctx_blend_plan: Optional[Any] = None
+    # While a selective-recompute prefill reads attention for its ranking: the
+    # ``AttnScore`` that takes the score layers' queries.
+    subctx_attn_score: Optional[Any] = None
 
     # For extend
     extend_num_tokens: Optional[int] = None

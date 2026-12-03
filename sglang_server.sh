@@ -27,7 +27,10 @@
 # TOPK_LAYER on, each picking from what the previous one kept: cdc@0.3,0.2,0.15. The arm
 # is the only place a ratio is set. After the ratio, +tailN also recomputes the last N
 # reused tokens of every position-contiguous run of them, +lastN those of the run nearest
-# the prompt end: cdc@0.15+tail10, cdc@0.15+last512.
+# the prompt end: cdc@0.15+tail10, cdc@0.15+last512. +attn ranks the reused tokens by the
+# attention the computed tokens give them at layers ATTN_LAYERS instead of by key change,
+# +attnN by that of the last N computed tokens, read from a first pass that recomputes
+# none of them: cdc@0.15+attn, cdc@0.15+attn16.
 #
 # Knobs:
 #
@@ -38,6 +41,7 @@
 #   TOOL_PARSER=qwen3_coder REASONING_PARSER= QUANT=  empty drops the flag
 #   Qwen3-30B-A3B:  MODEL=Qwen/Qwen3-30B-A3B CTXLEN=40960 TOOL_PARSER=qwen REASONING_PARSER=qwen3
 #   TOPK_LAYER CDC_TARGET CDC_MIN CDC_MAX             unset keeps the server default
+#   ATTN_LAYERS=26-30 the layers +attn reads; unset: the relative depth 22/40-25/40
 #   METRICS=1         --enable-metrics: Prometheus counters at /metrics, incl. the server's
 #                     TTFT histogram that subcontext_bench.py replay reads; the same for
 #                     every arm compared
@@ -137,7 +141,8 @@ done
 for v in SGLANG_DISABLE_SUBCONTEXT SGLANG_SUBCTX_TOPK_RATIO SGLANG_SUBCTX_TOPK_LAYER \
          SGLANG_SUBCTX_CDC_TARGET SGLANG_SUBCTX_MIN_CHUNK SGLANG_SUBCTX_CDC_MAX \
          SGLANG_SUBCTX_AUDIT SGLANG_SUBCTX_TRACE SGLANG_SUBCTX_ROTATE_GPU SGLANG_DUMP_TREE \
-         SGLANG_SUBCTX_TOPK_TAIL SGLANG_SUBCTX_KV_DEV_OUT SGLANG_SUBCTX_KV_DEV_REF; do
+         SGLANG_SUBCTX_TOPK_TAIL SGLANG_SUBCTX_KV_DEV_OUT SGLANG_SUBCTX_KV_DEV_REF \
+         SGLANG_SUBCTX_TOPK_SCORE SGLANG_SUBCTX_ATTN_LAYERS; do
   if [ -n "$(printenv "$v")" ]; then
     echo "REFUSING: $v is set in the environment; the arm and the knobs above set it."
     exit 1
@@ -154,11 +159,23 @@ case "$NAME" in
   off|cdc) ;;
   *) echo "REFUSING: unknown ARM='$ARM'; want off, cdc or cdc@ratio"; exit 1 ;;
 esac
+SCORE=
+if [[ "$TAIL" =~ ^attn([1-9][0-9]*)?$ ]]; then
+  SCORE=$TAIL
+  TAIL=
+  awk -v rs="$RATIO" 'BEGIN { exit !(rs !~ /,/ && rs > 0) }' || {
+    echo "REFUSING: ARM=$ARM: want cdc@ratio+attn or cdc@ratio+attnN, one ratio in (0, 1]"
+    exit 1; }
+fi
 if [ -n "$TAIL" ]; then
   [[ "$TAIL" =~ ^(tail|last)[1-9][0-9]*$ ]] && awk -v rs="$RATIO" \
       'BEGIN { split(rs, r, ","); exit !(r[1] > 0 && r[1] < 1) }' || {
-    echo "REFUSING: ARM=$ARM: want cdc@ratio+tailN or cdc@ratio+lastN, ratio in (0, 1)"
+    echo "REFUSING: ARM=$ARM: want cdc@ratio+tailN, cdc@ratio+lastN (ratio in (0, 1)) or cdc@ratio+attn[N]"
     exit 1; }
+fi
+if [ -n "${ATTN_LAYERS:-}" ]; then
+  [ -n "$SCORE" ] || { echo "REFUSING: ATTN_LAYERS sets the layers +attn reads; ARM=$ARM has no +attn"; exit 1; }
+  [[ "$ATTN_LAYERS" =~ ^[0-9]+-[0-9]+$ ]] || { echo "REFUSING: ATTN_LAYERS=$ATTN_LAYERS; want first-last, e.g. 26-30"; exit 1; }
 fi
 if [ "$BASE" != "$NAME" ]; then
   [ "$NAME" = cdc ] || { echo "REFUSING: ARM=$ARM: only cdc takes a ratio"; exit 1; }
@@ -174,6 +191,7 @@ if awk -v rs="$RATIO" 'BEGIN { split(rs, r, ","); exit !(r[1] > 0) }'; then
     for (i = 1; i <= n; i++) printf "%s%02d", (i > 1 ? "-" : ""), int(r[i] * 100 + 0.5) }')
 fi
 [ -z "$TAIL" ] || TAG=${TAG}_${TAIL}
+[ -z "$SCORE" ] || TAG=${TAG}_${SCORE}${ATTN_LAYERS:+_l${ATTN_LAYERS}}
 
 if [ "${1:-}" = check ]; then echo "$TAG"; exit 0; fi
 
@@ -225,6 +243,8 @@ case "$NAME" in
   cdc) SGLANG_SUBCTX_TOPK_RATIO=$RATIO ;;
 esac
 [ -z "$TAIL" ] || export SGLANG_SUBCTX_TOPK_TAIL=$TAIL
+[ -z "$SCORE" ] || export SGLANG_SUBCTX_TOPK_SCORE=$SCORE
+[ -z "${ATTN_LAYERS:-}" ] || export SGLANG_SUBCTX_ATTN_LAYERS=$ATTN_LAYERS
 [ -z "$KV_DEV_OUT" ] || export SGLANG_SUBCTX_KV_DEV_OUT=$KV_DEV_OUT
 [ -z "$KV_DEV_REF" ] || export SGLANG_SUBCTX_KV_DEV_REF=$KV_DEV_REF
 export SGLANG_SUBCTX_AUDIT=$AUDIT SGLANG_SUBCTX_TRACE=$TRACE \

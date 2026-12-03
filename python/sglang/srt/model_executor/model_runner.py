@@ -169,6 +169,7 @@ from sglang.srt.utils import (
     reserve_rope_cache_for_long_sequences,
     set_cuda_arch,
     slow_rank_detector,
+    subctx_config,
 )
 from sglang.srt.utils.nvtx_pytorch_hooks import PytHooks
 from sglang.srt.utils.offloader import (
@@ -2322,14 +2323,13 @@ class ModelRunner(ModelRunnerKVCacheMixin):
         positions in ``forward_batch.positions``), every row writing its K/V into its own
         slot. Each scored layer keeps the fresh rows and the reused rows whose key moved
         most; the cached keys are read before the layer writes over them. The attention
-        metadata is rebuilt after each cut.
+        metadata is rebuilt after each cut. With ``SGLANG_SUBCTX_TOPK_SCORE`` the reused
+        rows are ranked instead by ``_subctx_attn_score``, from a first pass.
         """
         plan = forward_batch.subctx_blend_plan
         model = self.model
-        pool = forward_batch.token_to_kv_pool
         num_layers = self.model_config.num_hidden_layers
 
-        plan.start()
         # Per request, the rows from its logprob start to its end: computed tokens only,
         # the last rows of the request at every cut.
         logprob_tails = (
@@ -2343,6 +2343,32 @@ class ModelRunner(ModelRunnerKVCacheMixin):
             if forward_batch.return_logprob
             else None
         )
+        if subctx_config.TOPK_SCORE:
+            plan.external_score = self._subctx_attn_score(forward_batch, plan, **kwargs)
+
+        start = self._subctx_blend_probe(forward_batch, plan, **kwargs)
+        plan.record_recomputed()
+
+        # The logits processor reads the logprob start against the rows left.
+        if logprob_tails is not None:
+            forward_batch.extend_logprob_start_lens_cpu = [
+                n - t for n, t in zip(plan.lens(), logprob_tails)
+            ]
+        return model.forward_split_prefill(
+            forward_batch.input_ids,
+            forward_batch.positions,
+            forward_batch,
+            (start, num_layers),
+            **kwargs,
+        )
+
+    def _subctx_blend_probe(self, forward_batch: ForwardBatch, plan, **kwargs) -> int:
+        """Run the plan's probe rows through its scored layers, cutting the batch down to
+        the rows each keeps; return the first layer still to run."""
+        model = self.model
+        pool = forward_batch.token_to_kv_pool
+
+        plan.start()
         # One slot per probe row, for whatever writes the KV (the attention backend, or
         # a model's fused RoPE + KV write).
         forward_batch.out_cache_loc = plan.probe_cache_loc
@@ -2367,20 +2393,64 @@ class ModelRunner(ModelRunnerKVCacheMixin):
             self._set_extend_lens(forward_batch, plan.lens())
             self.attn_backend.init_forward_metadata(forward_batch)
             start = layer + 1
-        plan.record_recomputed()
+        return start
 
-        # The logits processor reads the logprob start against the rows left.
-        if logprob_tails is not None:
-            forward_batch.extend_logprob_start_lens_cpu = [
-                n - t for n, t in zip(plan.lens(), logprob_tails)
-            ]
-        return model.forward_split_prefill(
-            forward_batch.input_ids,
-            forward_batch.positions,
-            forward_batch,
-            (start, num_layers),
-            **kwargs,
+    def _subctx_attn_score(
+        self, forward_batch: ForwardBatch, plan, **kwargs
+    ) -> torch.Tensor:
+        """Per reused row of ``plan``, its ``AttnScore``: from a pass that keeps no reused
+        row at the scored layer and stops after the last score layer. The batch's
+        positions are restored for the prefill that follows; the rows it writes are all
+        written again there."""
+        from sglang.srt.mem_cache.subctx_blend import AttnScore, attach_attn_score
+
+        layers = list(
+            subctx_config.attn_score_layers(self.model_config.num_hidden_layers)
         )
+        score = AttnScore(
+            plan,
+            forward_batch.req_to_token_pool.req_to_token,
+            forward_batch.token_to_kv_pool.get_key_buffer,
+            layers,
+            subctx_config.ATTN_READERS,
+        )
+        keep_counts = plan.keep_counts
+        plan.keep_counts = [[0] * plan.batch_size for _ in keep_counts]
+        positions = forward_batch.positions
+        hooks = attach_attn_score(self.model, score)
+        forward_batch.subctx_attn_score = score
+        try:
+            start = self._subctx_blend_probe(forward_batch, plan, **kwargs)
+            self.model.forward_split_prefill(
+                forward_batch.input_ids,
+                forward_batch.positions,
+                forward_batch,
+                (start, layers[-1] + 1),
+                **kwargs,
+            )
+        finally:
+            for hook in hooks:
+                hook.remove()
+            forward_batch.subctx_attn_score = None
+            plan.keep_counts = keep_counts
+        forward_batch.positions = positions
+        forward_batch.hidden_states = None
+        forward_batch.residual = None
+        for i in range(plan.batch_size):
+            logger.info(
+                "subctx attn score: rid=%s prompt=%d probe_start=%d computed=%d "
+                "reused=%d kept=%d readers=%d layers=%d-%d",
+                plan.rids[i],
+                plan.seq_lens[i],
+                plan.probe_starts[i],
+                plan.fresh_counts[i],
+                plan.reused_ptr[i + 1] - plan.reused_ptr[i],
+                keep_counts[0][i],
+                score.reader_counts[i],
+                layers[0],
+                layers[-1],
+            )
+        return score.score
 
     def forward_extend(
         self,
