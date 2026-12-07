@@ -4,13 +4,14 @@ Reads the ``sub_context`` block of ``/server_info`` (absent on a server not runn
 this fork). Exits non-zero with the reason on any mismatch.
 
 Usage:
-    check_remote_arm.py URL --arm off|cdc[@ratio[,ratio...]] [--audit B]
+    check_remote_arm.py URL --arm off|cdc[@ratio[,ratio...]][+tailN|+lastN|+attn[N]] [--audit B]
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 import urllib.request
 
@@ -29,7 +30,8 @@ def main() -> int:
     ap.add_argument(
         "--arm",
         required=True,
-        help="an arm as sglang_server.sh takes it: off, cdc or cdc@ratio[,ratio...]",
+        help="an arm as sglang_server.sh takes it: off, cdc, cdc@ratio[,ratio...], "
+        "optionally followed by +tailN, +lastN or +attn[N]",
     )
     ap.add_argument(
         "--audit",
@@ -39,11 +41,25 @@ def main() -> int:
         "the port)",
     )
     args = ap.parse_args()
-    name, _, ratio = args.arm.partition("@")
-    if name not in ("off", "cdc") or (ratio and name != "cdc"):
-        ap.error(f"unknown arm {args.arm!r}; want off, cdc or cdc@ratio")
+    base_arm, plus, suffix = args.arm.partition("+")
+    name, _, ratio = base_arm.partition("@")
+    if (
+        name not in ("off", "cdc")
+        or (ratio and name != "cdc")
+        or (plus and not suffix)
+        or (suffix and not ratio)
+        or (suffix and not re.fullmatch(r"(tail|last)[1-9][0-9]*|attn([1-9][0-9]*)?", suffix))
+    ):
+        ap.error(
+            f"unknown arm {args.arm!r}; want off, cdc, cdc@ratio or "
+            "cdc@ratio+tailN / +lastN / +attn[N]"
+        )
     want_split = name == "cdc"
     want_ratios = _ratios(ratio or "0")
+    # sglang_server.sh exports +attn[N] as SGLANG_SUBCTX_TOPK_SCORE, the others as
+    # SGLANG_SUBCTX_TOPK_TAIL; /server_info reports them as topk_score / topk_tail.
+    want_score = suffix if suffix.startswith("attn") else ""
+    want_tail = "" if want_score else suffix
 
     base = args.url.rstrip("/")
     try:
@@ -89,6 +105,16 @@ def main() -> int:
             f"REFUSING: asked for topk_ratios={want_ratios} but the server reports "
             f"topk_ratios={got!r}. Ratios are swept within one arm name, so a mismatch "
             "here produces a table whose rows are all the same run.",
+            file=sys.stderr,
+        )
+        return 1
+
+    got_tail, got_score = sub.get("topk_tail") or "", sub.get("topk_score") or ""
+    if (got_tail, got_score) != (want_tail, want_score):
+        print(
+            f"REFUSING: asked for {args.arm} (topk_tail={want_tail!r}, "
+            f"topk_score={want_score!r}) but the server reports "
+            f"topk_tail={got_tail!r}, topk_score={got_score!r}",
             file=sys.stderr,
         )
         return 1

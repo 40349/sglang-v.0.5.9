@@ -28,6 +28,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import statistics
 import sys
 import threading
@@ -1208,14 +1209,13 @@ def _overhead_value(
     return _added_us_per_req(arm, base, stage, n_req)
 
 
-def _split_ratio_stem(stem: str) -> Tuple[str, Optional[Tuple[int, ...]]]:
-    """``"cdc_r15"`` -> ``("cdc", (15,))``; ``"cdc_r30-20-15"`` -> ``("cdc", (30, 20, 15))``;
-    any other stem -> ``(stem, None)``."""
-    base, _, tail = stem.rpartition("_r")
-    parts = tail.split("-")
-    if base and all(p.isdigit() for p in parts):
-        return base, tuple(int(p) for p in parts)
-    return stem, None
+def _split_ratio_stem(stem: str) -> Tuple[str, Optional[Tuple[int, ...]], str]:
+    """``"cdc_r15"`` -> ``("cdc", (15,), "")``; ``"cdc_r30-20-15"`` -> ``("cdc", (30, 20, 15), "")``;
+    ``"cdc_r15_attn16"`` -> ``("cdc", (15,), "attn16")``; any other stem -> ``(stem, None, "")``."""
+    m = re.fullmatch(r"(.+?)_r(\d+(?:-\d+)*)(?:_(.+))?", stem)
+    if m:
+        return m.group(1), tuple(int(p) for p in m.group(2).split("-")), m.group(3) or ""
+    return stem, None, ""
 
 
 def cmd_summary(args: argparse.Namespace) -> int:
@@ -1233,13 +1233,14 @@ def cmd_summary(args: argparse.Namespace) -> int:
     for stem in sorted(want, key=lambda s: (
         [k for k, _ in ARM_STEMS].index(_split_ratio_stem(s)[0]),
         _split_ratio_stem(s)[1] or (),
+        _split_ratio_stem(s)[2],
     )):
-        base_stem, ratios = _split_ratio_stem(stem)
+        base_stem, ratios, extra = _split_ratio_stem(stem)
         arm = _load_arm(args.dir, stem)
         if arm is not None:
             arm["label"] = known[base_stem] + (
                 f" +{'/'.join(str(r) for r in ratios)}% recompute" if ratios else ""
-            )
+            ) + (f" +{extra}" if extra else "")
             arms.append(arm)
     if not arms:
         print(f"no arms found under {args.dir} "
@@ -1251,7 +1252,7 @@ def cmd_summary(args: argparse.Namespace) -> int:
         print(f"WARNING: no baseline arm in {args.arms}; the deltas below are "
               f"against {base['label']}, not against the split being off.")
 
-    W, V, D = 40, 13, 10
+    W, V, D = 40, max(16, 2 + max(len(a["label"]) for a in arms)), 10
     head = f"{'':<{W}}" + "".join(
         f"{a['label']:>{V}}" + ("" if i == 0 else f"{'vs base':>{D}}")
         for i, a in enumerate(arms)
