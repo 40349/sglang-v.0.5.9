@@ -119,7 +119,8 @@ if ATTN_LAYERS and (_attn_layers is None or int(_attn_layers.group(1)) > int(_at
         f"SGLANG_SUBCTX_ATTN_LAYERS={ATTN_LAYERS!r}; want first-last, e.g. 26-30"
     )
 
-# Per-request K/V records: every request that finishes writes one file into KV_DEV_OUT.
+# Per-request K/V records: every request that finishes, except a document computed alone
+# (DOCS=isolated), writes one file into KV_DEV_OUT.
 # Without KV_DEV_REF the file holds the request's token ids and K/V at every layer; with
 # KV_DEV_REF (a file of that kind) it holds, per layer and row, the squared distance of the
 # request's K and V from the reference's, and the request's reused and recomputed positions.

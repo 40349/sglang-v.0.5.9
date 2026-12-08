@@ -56,7 +56,8 @@
 #                     output does not depend on the requests batched with it; slower, timings
 #                     not comparable with runs without it
 #   AUDIT TRACE ROTATE_GPU DUMP_TREE                  diagnostics; timings then unusable
-#   KV_DEV_OUT=DIR    every finished request writes its K/V at every layer to DIR/<n>.pt;
+#   KV_DEV_OUT=DIR    every finished request (a document computed alone excepted) writes
+#                     its K/V at every layer to DIR/<n>.pt;
 #   KV_DEV_REF=FILE   with KV_DEV_OUT: instead, its K/V distance from FILE (such a record),
 #                     per layer and row (python/sglang/srt/utils/subctx_kv_dev.py)
 #   SERVER_LOG CAPTURE FWD_TRACE STAGE                output paths; empty turns one off

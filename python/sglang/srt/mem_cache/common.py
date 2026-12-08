@@ -550,7 +550,7 @@ def release_kv_cache(req: Req, tree_cache: BasePrefixCache, is_insert: bool = Tr
 
     from sglang.srt.utils import subctx_config
 
-    if subctx_config.KV_DEV_OUT and req.finished():
+    if subctx_config.KV_DEV_OUT and req.finished() and not req.doc_block:
         from sglang.srt.utils.subctx_kv_dev import record
 
         record(req, tree_cache)
