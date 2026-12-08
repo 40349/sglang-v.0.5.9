@@ -778,6 +778,21 @@ class TokenizerManager(TokenizerCommunicatorMixin, TokenizerManagerMultiItemMixi
             sub_context_ends = clip_block_ends(
                 sub_context_ends, len(input_ids), obj.rid
             )
+        attn_readers = getattr(obj, "attn_readers", None)
+        if attn_readers is not None:
+            vocab = self.model_config.vocab_size
+            if not all(type(t) is int and 0 <= t < vocab for t in attn_readers):
+                raise ValueError(
+                    f"attn_readers must be token ids in [0, {vocab}), got "
+                    f"{len(attn_readers)} values"
+                )
+            limit = self.server_args.chunked_prefill_size
+            if limit and limit > 0 and len(attn_readers) > limit:
+                raise ValueError(
+                    f"attn_readers has {len(attn_readers)} tokens, more than the "
+                    f"chunked prefill size {limit}"
+                )
+            attn_readers = list(attn_readers) or None
         # Documents: one block each, cut at both edges, no cut inside.
         doc_spans = None
         if (
@@ -808,6 +823,7 @@ class TokenizerManager(TokenizerCommunicatorMixin, TokenizerManagerMultiItemMixi
             token_type_ids,
             sub_context_ends=sub_context_ends,
             doc_spans=doc_spans,
+            attn_readers=attn_readers,
         )
 
     async def _compute_docs_alone(
@@ -1016,6 +1032,7 @@ class TokenizerManager(TokenizerCommunicatorMixin, TokenizerManagerMultiItemMixi
         token_type_ids: Optional[List[int]] = None,
         sub_context_ends: Optional[List[int]] = None,
         doc_spans: Optional[List[List[int]]] = None,
+        attn_readers: Optional[List[int]] = None,
     ) -> Union[TokenizedGenerateReqInput, TokenizedEmbeddingReqInput]:
         """Create a tokenized request object from common parameters."""
         # Parse sampling parameters
@@ -1063,6 +1080,7 @@ class TokenizerManager(TokenizerCommunicatorMixin, TokenizerManagerMultiItemMixi
                 sub_context_ends=sub_context_ends,
                 doc_spans=doc_spans,
                 doc_block=obj.doc_block,
+                attn_readers=attn_readers,
                 routing_key=obj.routing_key,
                 need_wait_for_image=obj.need_wait_for_image,
                 num_items_assigned=obj.num_items_assigned,

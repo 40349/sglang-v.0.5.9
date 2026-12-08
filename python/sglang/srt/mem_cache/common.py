@@ -444,6 +444,18 @@ def alloc_for_extend(
                 TOPK_LAYER,
                 record_reqs=bool(subctx_config.KV_DEV_OUT),
             )
+            if subctx_config.TOPK_SCORE:
+                from sglang.srt.mem_cache.subctx_blend import take_probe_slots
+
+                def evict_and_alloc(n):
+                    evict_from_tree_cache(batch.tree_cache, n)
+                    return batch.tree_cache.token_to_kv_pool_allocator.alloc(n)
+
+                take_probe_slots(
+                    batch.subctx_blend_plan,
+                    batch.model_config.context_len,
+                    evict_and_alloc,
+                )
         return out_cache_loc, req_pool_indices_device, req_pool_indices
 
     write_cache_indices(

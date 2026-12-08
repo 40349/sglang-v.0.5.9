@@ -265,6 +265,11 @@ class GenerateReqInput(BaseReq, APIServingTimingMixin):
     # The whole prompt is one document computed alone (SGLANG_SUBCTX_DOCS=isolated): it
     # is matched on its prefix only and registered as one chunk.
     doc_block: bool = False
+    # Token ids placed after the prompt's end in the pass that ranks the reused tokens
+    # by attention (SGLANG_SUBCTX_TOPK_SCORE): their queries are the ones read there,
+    # instead of the computed tokens'. They are not part of the prompt or its cache.
+    # Refused with overlap scheduling on; dropped under SGLANG_DISABLE_SUBCONTEXT=1.
+    attn_readers: Optional[List[int]] = None
 
     # Routing key for routing-key schedule policy
     routing_key: Optional[str] = None
@@ -696,6 +701,7 @@ class GenerateReqInput(BaseReq, APIServingTimingMixin):
             sub_context_ends=self.sub_context_ends,
             doc_spans=self.doc_spans,
             doc_block=self.doc_block,
+            attn_readers=self.attn_readers,
             no_logs=self.no_logs,
             custom_labels=self.custom_labels,
             return_bytes=self.return_bytes,
@@ -778,6 +784,9 @@ class TokenizedGenerateReqInput(BaseReq):
     doc_spans: Optional[List[List[int]]] = None
     # Sub-context: the prompt is one document computed alone.
     doc_block: bool = False
+    # Sub-context: token ids whose queries rank the reused tokens by attention, placed
+    # after the prompt in that pass only.
+    attn_readers: Optional[List[int]] = None
 
     # Routing key for routing-key schedule policy
     routing_key: Optional[str] = None

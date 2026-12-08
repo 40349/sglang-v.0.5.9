@@ -50,7 +50,7 @@ from unittest import mock
 import torch
 
 from sglang.srt.managers.schedule_batch import Req
-from sglang.srt.mem_cache.subctx_blend import build_plan
+from sglang.srt.mem_cache.subctx_blend import build_plan, take_probe_slots
 from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.utils import subctx_config, subctx_kv_dev
@@ -164,16 +164,40 @@ def init_attn_metadata(fb):
     )
 
 
+PROBE_SLOT0 = 900
+
+
+class FakeAllocator:
+    """Hands out slots from ``PROBE_SLOT0`` on, at most ``room``; records each alloc
+    size and each freed tensor."""
+
+    def __init__(self, room=NUM_SLOTS - PROBE_SLOT0):
+        self.room = room
+        self.allocs = []
+        self.frees = []
+
+    def alloc(self, n):
+        self.allocs.append(n)
+        if n > self.room:
+            return None
+        return torch.arange(PROBE_SLOT0, PROBE_SLOT0 + n, dtype=torch.int64)
+
+    def free(self, slots):
+        self.frees.append(slots.clone())
+
+
 class FakeRunner:
     forward_subctx_blend = ModelRunner.forward_subctx_blend
     _subctx_blend_probe = ModelRunner._subctx_blend_probe
     _subctx_attn_score = ModelRunner._subctx_attn_score
+    _subctx_run_probe = ModelRunner._subctx_run_probe
     _set_extend_lens = ModelRunner._set_extend_lens
 
-    def __init__(self, model):
+    def __init__(self, model, allocator=None):
         self.model = model
         self.model_config = SimpleNamespace(num_hidden_layers=NUM_LAYERS)
         self.attn_backend = SimpleNamespace(init_forward_metadata=init_attn_metadata)
+        self.token_to_kv_pool_allocator = allocator or FakeAllocator()
 
 
 def make_req(
@@ -285,8 +309,10 @@ class Scenario:
         record_reqs=False,
         record_att=False,
         external_score=None,
+        allocator=None,
     ):
         self.model = ToyModel(seed)
+        self.allocator = allocator or FakeAllocator()
         self.reqs = reqs
         self.batch, out_cache_loc = lay_out(reqs)
         self.kv = FakeKVPool()
@@ -315,6 +341,7 @@ class Scenario:
             self.batch, out_cache_loc, list(ratios), check_layer, record_reqs=record_reqs
         )
         self.plan.external_score = external_score
+        take_probe_slots(self.plan, MAX_POS, self.allocator.alloc)
         starts = [r.sub_context_probe_start() for r in reqs]
         ids = [t for r, s in zip(reqs, starts) for t in r.fill_ids[s:]]
         positions = [p for r, s in zip(reqs, starts) for p in range(s, len(r.fill_ids))]
@@ -326,7 +353,9 @@ class Scenario:
             req_to_token_pool=self.batch.req_to_token_pool,
             extend_seq_lens=torch.zeros(len(reqs), dtype=torch.int32),
             extend_seq_lens_cpu=[len(r.sub_context_fresh_positions()) for r in reqs],
-            seq_lens_cpu=[len(r.fill_ids) for r in reqs],
+            seq_lens=torch.tensor([len(r.fill_ids) for r in reqs]),
+            seq_lens_cpu=torch.tensor([len(r.fill_ids) for r in reqs]),
+            seq_lens_sum=sum(len(r.fill_ids) for r in reqs),
             req_pool_indices_cpu=[r.req_pool_idx for r in reqs],
             hidden_states=None,
             residual=None,
@@ -344,7 +373,7 @@ class Scenario:
             return select(cached, fresh)
 
         self.plan.select = recording_select
-        self.out = FakeRunner(self.model).forward_subctx_blend(self.fb)
+        self.out = FakeRunner(self.model, self.allocator).forward_subctx_blend(self.fb)
         self._record()
 
     def _record(self):
@@ -726,6 +755,103 @@ class TestAttnScore(unittest.TestCase):
         self.assertEqual(list(subctx_config.attn_score_layers(48)), [26, 27, 28, 29, 30])
         self.assertEqual(list(subctx_config.attn_score_layers(40)), [22, 23, 24, 25])
         self.assertEqual(list(subctx_config.attn_score_layers(36)), [20, 21, 22, 23])
+
+
+READERS = [7, 9, 11, 13, 15]
+
+
+def probe_batch(readers=READERS):
+    """``attn_batch`` with ``readers`` as the first request's attn_readers."""
+    reqs = attn_batch()
+    reqs[0].attn_readers = list(readers)
+    return reqs
+
+
+def appended_batch(readers=READERS):
+    """``attn_batch`` with ``readers`` appended to the first prompt, computed there."""
+    reqs = attn_batch()
+    ids = reqs[0].fill_ids + list(readers)
+    reqs[0] = make_req(
+        len(ids), [(0, 4, 100), (8, 24, 500), (30, 44, 530)], exact=4, ids=ids
+    )
+    return reqs
+
+
+class TestProbeReaders(unittest.TestCase):
+    def scores(self, sc, rid):
+        return {
+            p: v for (r, p), v in TestAttnScore.got(None, sc).items() if r == rid
+        }
+
+    def assert_scores_close(self, got, want):
+        self.assertEqual(set(got), set(want))
+        for p in want:
+            self.assertTrue(math.isclose(got[p], want[p], rel_tol=1e-6), p)
+        self.assertTrue(any(v > 0 for v in got.values()))
+
+    def test_probe_rows_read_as_the_same_tokens_computed_after_the_prompt(self):
+        for spec, last in (("attn", len(READERS)), ("attn3", 3)):
+            with attn(spec, "2-3"):
+                probed = Scenario(probe_batch(), [0.25], 1)
+                plain = Scenario(attn_batch(), [0.25], 1)
+            with attn(f"attn{last}", "2-3"):
+                appended = Scenario(appended_batch(), [0.25], 1)
+            self.assert_scores_close(
+                self.scores(probed, "r0"), self.scores(appended, "r0")
+            )
+            # The request without readers is read by its computed rows.
+            self.assert_scores_close(
+                self.scores(probed, "r1"), self.scores(plain, "r1")
+            )
+
+    def test_probe_slots_are_freed_and_nothing_else_differs_from_a_handed_score(self):
+        with attn("attn", "2-3"):
+            sc = Scenario(probe_batch(), [0.25], 1)
+        self.assertEqual(sc.allocator.allocs, [len(READERS)])
+        self.assertEqual(len(sc.allocator.frees), 1)
+        self.assertEqual(
+            sc.allocator.frees[0].tolist(),
+            list(range(PROBE_SLOT0, PROBE_SLOT0 + len(READERS))),
+        )
+        self.assertIsNone(sc.plan.probe_slots)
+        handed = Scenario(
+            attn_batch(), [0.25], 1, external_score=sc.plan.external_score.clone()
+        )
+        self.assertEqual(handed.running[NUM_LAYERS - 1], sc.running[NUM_LAYERS - 1])
+        for layer in range(NUM_LAYERS):
+            for buf in ("k_buffer", "v_buffer"):
+                torch.testing.assert_close(
+                    getattr(sc.kv, buf)[layer][:PROBE_SLOT0],
+                    getattr(handed.kv, buf)[layer][:PROBE_SLOT0],
+                    rtol=0,
+                    atol=0,
+                    equal_nan=True,
+                )
+        torch.testing.assert_close(sc.out, handed.out, rtol=0, atol=0)
+        self.assertEqual(sc.fb.positions.tolist(), handed.fb.positions.tolist())
+        self.assertEqual(sc.fb.input_ids.tolist(), handed.fb.input_ids.tolist())
+        self.assertEqual(sc.fb.seq_lens_cpu.tolist(), handed.fb.seq_lens_cpu.tolist())
+        for req in sc.reqs:
+            n = len(req.fill_ids)
+            rows = [
+                s.batch.req_to_token_pool.req_to_token[req.req_pool_idx, :n].tolist()
+                for s in (sc, handed)
+            ]
+            self.assertEqual(rows[0], rows[1])
+
+    def test_readers_past_the_last_position_are_cut(self):
+        with attn("attn", "2-3"):
+            sc = Scenario(probe_batch(list(range(1, 101))), [0.25], 1)
+        self.assertEqual(sc.allocator.allocs, [MAX_POS - 48])
+
+    def test_without_room_the_computed_rows_read(self):
+        with attn("attn", "2-3"):
+            sc = Scenario(probe_batch(), [0.25], 1, allocator=FakeAllocator(room=2))
+            plain = Scenario(attn_batch(), [0.25], 1)
+        self.assertEqual(sc.allocator.frees, [])
+        self.assertIsNone(sc.plan.probe_slots)
+        for rid in ("r0", "r1"):
+            self.assertEqual(self.scores(sc, rid), self.scores(plain, rid))
 
 
 class TestKVDevRecord(unittest.TestCase):

@@ -14,10 +14,13 @@ positions is made on the device.
 from __future__ import annotations
 
 import bisect
+import logging
 from dataclasses import dataclass
 from typing import List, Optional
 
 import torch
+
+logger = logging.getLogger(__name__)
 
 # Rows scored per step, bounding the fp32 temporaries.
 SCORE_CHUNK_ROWS = 8192
@@ -75,6 +78,13 @@ class BlendPlan:
     external_score: Optional[torch.Tensor] = None
     # The batch's requests, given only when ``record_recomputed`` is to run.
     reqs: Optional[list] = None
+    # Per request: the token ids ``AttnScore`` reads the queries of, run after the
+    # request's end (``Req.attn_readers``; empty: none). None: no request has any.
+    reader_ids: Optional[List[List[int]]] = None
+    # Per request: the rows of ``reader_ids`` that run, after its end; and one KV slot
+    # per such row, request after request. Set by ``take_probe_slots``; None: none run.
+    probe_counts: Optional[List[int]] = None
+    probe_slots: Optional[torch.Tensor] = None
 
     # Rows still running, ascending, and the reused ones among them as indices into
     # ``reused_rows``, grouped per request. Set by ``start``.
@@ -264,17 +274,51 @@ def build_plan(
         rids=[req.rid for req in batch.reqs],
         forced=forced,
         reqs=list(batch.reqs) if record_reqs else None,
+        reader_ids=(
+            [list(req.attn_readers or ()) for req in batch.reqs]
+            if any(req.attn_readers for req in batch.reqs)
+            else None
+        ),
     )
 
 
-class AttnScore:
-    """Per reused row of a plan: the attention the request's computed rows give it.
+def take_probe_slots(plan: BlendPlan, max_len: int, alloc) -> None:
+    """Give ``plan`` its probe rows: per request, its ``reader_ids`` cut to the
+    positions below ``max_len``, none for a request without reused rows; and their KV
+    slots from ``alloc(n)``, which returns None when it has no room. A no-op without
+    reader ids; with no room, no probe row runs."""
+    if plan.reader_ids is None:
+        return
+    counts = [
+        min(len(ids), max(0, max_len - seq_len)) if hi > lo else 0
+        for ids, seq_len, lo, hi in zip(
+            plan.reader_ids, plan.seq_lens, plan.reused_ptr, plan.reused_ptr[1:]
+        )
+    ]
+    total = sum(counts)
+    if total == 0:
+        return
+    slots = alloc(total)
+    if slots is None:
+        logger.warning(
+            "subctx attn score: no room for %d probe rows; the computed rows read",
+            total,
+        )
+        return
+    plan.probe_counts = counts
+    plan.probe_slots = slots
 
-    Per score layer, the attention weight of each reader row on the row's position,
-    averaged over heads, then the L2 norm over the reader rows; ``score`` holds the mean
-    over the score layers. The readers are the computed rows of the request, or its last
-    ``readers`` of them. ``add`` is fed each score layer's queries while only computed
-    rows run, i.e. after a scored layer kept no reused row.
+
+class AttnScore:
+    """Per reused row of a plan: the attention its request's readers give it.
+
+    Per score layer, the attention weight of each reader on the row's position,
+    averaged over heads, then the L2 norm over the readers; ``score`` holds the mean
+    over the score layers. A request's readers are its ``probe_counts[i]`` probe rows,
+    run after its end, when that count is set; else its computed rows. Of either, the
+    last ``readers`` when ``readers`` is set. ``add`` is fed each score layer's queries:
+    of the plan's rows still running, after a scored layer kept no reused row; then,
+    with ``probing`` set, of the probe rows, request after request.
     """
 
     def __init__(
@@ -296,40 +340,58 @@ class AttnScore:
             dtype=torch.float32,
             device=plan.probe_cache_loc.device,
         )
+        # Per request: its probe rows, at positions seq_len .. seq_len + count - 1.
+        self.probe_counts = [0] * plan.batch_size
+        # Whether the queries ``add`` is fed are the probe rows'.
+        self.probing = False
         # Per request: the reader rows of the last layer added.
         self.reader_counts = [0] * plan.batch_size
 
     def add(self, layer_id: int, q: torch.Tensor, scaling: float) -> None:
         """Add score layer ``layer_id``. ``q`` [rows, heads, dim] holds the post-RoPE
-        queries of the rows running, ``plan.rows``; this layer's keys of every position
-        are in the pool. Other layers are ignored."""
+        queries of the rows running: ``plan.rows``, or with ``probing`` the probe rows.
+        This layer's keys of every position they see are in the pool, through
+        ``req_to_token``. Other layers are ignored."""
         if layer_id not in self.layers:
             return
         plan = self.plan
-        assert plan.reused.numel() == 0, "attention is read while reused rows still run"
+        if self.probing:
+            lens = self.probe_counts
+        else:
+            assert (
+                plan.reused.numel() == 0
+            ), "attention is read while reused rows still run"
+            lens = plan.lens()
         keys_all = self.key_buffer(layer_id)
         dtype = torch.promote_types(q.dtype, torch.float32)
         row = 0
-        for i, n in enumerate(plan.lens()):
+        for i, n in enumerate(lens):
             lo, hi = plan.reused_ptr[i], plan.reused_ptr[i + 1]
             n_read = min(n, self.readers) if self.readers else n
             first = row + n - n_read
             row += n
-            if hi == lo or n_read == 0:
+            if hi == lo or n_read == 0 or self.probing != (self.probe_counts[i] > 0):
                 continue
             self.reader_counts[i] = n_read
             seq_len = plan.seq_lens[i]
-            slots = self.req_to_token[plan.req_pool_indices[i], :seq_len].long()
+            shift = plan.probe_starts[i] - plan.row_offsets[i]
+            if self.probing:
+                key_len = seq_len + n
+                qpos = torch.arange(
+                    key_len - n_read, key_len, device=q.device, dtype=torch.int64
+                )
+            else:
+                key_len = seq_len
+                qpos = plan.rows[first : first + n_read] + shift
+            slots = self.req_to_token[plan.req_pool_indices[i], :key_len].long()
             k = keys_all[slots].to(dtype)
             hkv = k.shape[1]
             qr = q[first : first + n_read].to(dtype)
             heads = qr.shape[1]
             qr = qr.reshape(n_read, hkv, heads // hkv, qr.shape[-1])
-            shift = plan.probe_starts[i] - plan.row_offsets[i]
-            qpos = plan.rows[first : first + n_read] + shift
-            keypos = torch.arange(seq_len, device=k.device)
-            sq = torch.zeros(seq_len, dtype=dtype, device=k.device)
-            step = max(1, ATTN_CHUNK_WEIGHTS // (heads * seq_len))
+            keypos = torch.arange(key_len, device=k.device)
+            sq = torch.zeros(key_len, dtype=dtype, device=k.device)
+            step = max(1, ATTN_CHUNK_WEIGHTS // (heads * key_len))
             for a in range(0, n_read, step):
                 s = torch.einsum("nkgd,lkd->kgnl", qr[a : a + step], k) * scaling
                 s.masked_fill_(keypos[None, :] > qpos[a : a + step, None], float("-inf"))

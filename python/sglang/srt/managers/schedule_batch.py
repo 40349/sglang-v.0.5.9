@@ -567,6 +567,7 @@ class Req(ReqDllmMixin):
         sub_context_ends: Optional[List[int]] = None,
         doc_spans: Optional[List[List[int]]] = None,
         doc_block: bool = False,
+        attn_readers: Optional[List[int]] = None,
         routing_key: Optional[str] = None,
         dimensions: Optional[int] = None,
         http_worker_ipc: Optional[str] = None,
@@ -640,6 +641,9 @@ class Req(ReqDllmMixin):
         # Sub-context: the prompt is one document computed alone; matched on its prefix
         # only and registered as one chunk.
         self.doc_block = doc_block
+        # Sub-context: token ids whose queries rank the reused tokens by attention,
+        # placed after the prompt in that pass only. None: the computed tokens' queries.
+        self.attn_readers = attn_readers
         # Tokens matched in the tree but not reused. Drained by the forward trace.
         self.sub_context_discarded: int = 0
         # The nodes the scan copied runs from, locked until the copies are in the tree.

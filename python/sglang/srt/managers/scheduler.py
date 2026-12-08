@@ -1673,6 +1673,7 @@ class Scheduler(
                 sub_context_ends=recv_req.sub_context_ends,
                 doc_spans=recv_req.doc_spans,
                 doc_block=recv_req.doc_block,
+                attn_readers=recv_req.attn_readers,
             )
             req.tokenizer = self.tokenizer
 
@@ -1768,6 +1769,18 @@ class Scheduler(
                 if req.sub_context_ends
                 else None
             )
+        if req.attn_readers:
+            from sglang.srt.utils.subctx_config import TOPK_SCORE
+
+            refusal = None
+            if not TOPK_SCORE:
+                refusal = "attn_readers needs SGLANG_SUBCTX_TOPK_SCORE"
+            elif self.enable_overlap:
+                refusal = "attn_readers needs --disable-overlap-schedule"
+            if refusal:
+                req.set_finish_with_abort(refusal)
+                self._add_request_to_queue(req)
+                return
 
         if not recv_req.return_logprob and recv_req.logprob_start_len != -1:
             # When return_logprob is False, logprob_start_len should be ignored

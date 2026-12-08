@@ -2399,9 +2399,10 @@ class ModelRunner(ModelRunnerKVCacheMixin):
         self, forward_batch: ForwardBatch, plan, **kwargs
     ) -> torch.Tensor:
         """Per reused row of ``plan``, its ``AttnScore``: from a pass that keeps no reused
-        row at the scored layer and stops after the last score layer. The batch's
-        positions are restored for the prefill that follows; the rows it writes are all
-        written again there."""
+        row at the scored layer and stops after the last score layer, followed by the
+        plan's probe rows (``take_probe_slots``). The batch is restored for the prefill
+        that follows; the rows it writes are all written again there, and the probe
+        rows' slots are freed."""
         from sglang.srt.mem_cache.subctx_blend import AttnScore, attach_attn_score
 
         layers = list(
@@ -2414,9 +2415,21 @@ class ModelRunner(ModelRunnerKVCacheMixin):
             layers,
             subctx_config.ATTN_READERS,
         )
+        probe_slots = plan.probe_slots
+        if probe_slots is not None:
+            score.probe_counts = list(plan.probe_counts)
         keep_counts = plan.keep_counts
         plan.keep_counts = [[0] * plan.batch_size for _ in keep_counts]
-        positions = forward_batch.positions
+        saved = {
+            name: getattr(forward_batch, name)
+            for name in (
+                "input_ids",
+                "positions",
+                "seq_lens",
+                "seq_lens_cpu",
+                "seq_lens_sum",
+            )
+        }
         hooks = attach_attn_score(self.model, score)
         forward_batch.subctx_attn_score = score
         try:
@@ -2428,18 +2441,27 @@ class ModelRunner(ModelRunnerKVCacheMixin):
                 (start, layers[-1] + 1),
                 **kwargs,
             )
+            if probe_slots is not None:
+                score.probing = True
+                self._subctx_run_probe(
+                    forward_batch, plan, score, probe_slots, layers[-1] + 1
+                )
         finally:
             for hook in hooks:
                 hook.remove()
             forward_batch.subctx_attn_score = None
             plan.keep_counts = keep_counts
-        forward_batch.positions = positions
+            for name, value in saved.items():
+                setattr(forward_batch, name, value)
+            if probe_slots is not None:
+                plan.probe_slots = None
+                self.token_to_kv_pool_allocator.free(probe_slots)
         forward_batch.hidden_states = None
         forward_batch.residual = None
         for i in range(plan.batch_size):
             logger.info(
                 "subctx attn score: rid=%s prompt=%d probe_start=%d computed=%d "
-                "reused=%d kept=%d readers=%d layers=%d-%d",
+                "reused=%d kept=%d readers=%d layers=%d-%d probe=%d",
                 plan.rids[i],
                 plan.seq_lens[i],
                 plan.probe_starts[i],
@@ -2449,8 +2471,53 @@ class ModelRunner(ModelRunnerKVCacheMixin):
                 score.reader_counts[i],
                 layers[0],
                 layers[-1],
+                score.probe_counts[i],
             )
         return score.score
+
+    def _subctx_run_probe(
+        self, forward_batch: ForwardBatch, plan, score, slots: torch.Tensor, end: int
+    ) -> None:
+        """Run each request's probe rows through layers ``[0, end)``: its
+        ``plan.reader_ids`` at positions seq_len onward, their K/V in ``slots``, entered
+        in ``req_to_token`` past the request's end."""
+        req_to_token = forward_batch.req_to_token_pool.req_to_token
+        device = slots.device
+        ids: List[int] = []
+        positions: List[int] = []
+        cursor = 0
+        for i, n in enumerate(score.probe_counts):
+            if n == 0:
+                continue
+            seq_len = plan.seq_lens[i]
+            ids.extend(plan.reader_ids[i][:n])
+            positions.extend(range(seq_len, seq_len + n))
+            req_to_token[plan.req_pool_indices[i], seq_len : seq_len + n] = slots[
+                cursor : cursor + n
+            ].to(req_to_token.dtype)
+            cursor += n
+        lens = [s + n for s, n in zip(plan.seq_lens, score.probe_counts)]
+        forward_batch.input_ids = torch.tensor(
+            ids, dtype=forward_batch.input_ids.dtype
+        ).to(device, non_blocking=True)
+        forward_batch.positions = torch.tensor(
+            positions, dtype=forward_batch.positions.dtype
+        ).to(device, non_blocking=True)
+        forward_batch.out_cache_loc = slots
+        forward_batch.seq_lens = torch.tensor(
+            lens, dtype=forward_batch.seq_lens.dtype
+        ).to(device, non_blocking=True)
+        forward_batch.seq_lens_cpu = torch.tensor(
+            lens, dtype=forward_batch.seq_lens_cpu.dtype
+        )
+        forward_batch.seq_lens_sum = sum(lens)
+        self._set_extend_lens(forward_batch, list(score.probe_counts))
+        self.attn_backend.init_forward_metadata(forward_batch)
+        forward_batch.hidden_states = None
+        forward_batch.residual = None
+        self.model.forward_split_prefill(
+            forward_batch.input_ids, forward_batch.positions, forward_batch, (0, end)
+        )
 
     def forward_extend(
         self,
