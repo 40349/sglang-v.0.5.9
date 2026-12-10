@@ -704,6 +704,65 @@ class TestChainedIndex(unittest.TestCase):
         self.assertEqual(held & set(owners) & set(allocator.freed), set(), "freed but held")
 
 
+class TestRegisterOnly(unittest.TestCase):
+    """A register-only request is matched on its prefix like a plain request and
+    registers its blocks like a split one."""
+
+    HEAD_A = list(range(1, 41))
+    HEAD_B = list(range(900, 910))
+    HEAD_C = list(range(800, 840))
+    TAIL = list(range(500, 540))
+
+    def _cache(self):
+        cache, pool, allocator = make_cache(rotator=FakeRotator())
+        wide_pool(pool)
+        cache.sub_context_index = SubContextIndex(min_chunk_tokens=32)
+        return cache, pool, allocator
+
+    def _run(self, cache, pool, req, first_slot):
+        prefill_chained(cache, pool, req, first_slot=first_slot)
+        decode_and_finish(cache, pool, req, [], first_slot=first_slot + 1000)
+
+    def _starts(self, cache, ids):
+        return [s for _n, s in cache.sub_context_index.locations(chunk_id(ids, None))]
+
+    def test_a_registered_block_is_not_copied_into_a_register_only_request(self):
+        cache, pool, _ = self._cache()
+        self._run(cache, pool, make_req("r1", [self.HEAD_A, self.TAIL]), 100)
+        req = make_req("r2", [self.HEAD_B, self.TAIL], req_pool_idx=1)
+        req.sub_context_register_only = True
+        req.init_next_round_input(cache)
+
+        self.assertIsNone(req.sub_context_layout)
+        self.assertEqual(cache.kv_rotator.calls, [])
+        self.assertEqual(len(req.prefix_indices), 0)
+
+    def test_the_prefix_still_matches(self):
+        cache, pool, _ = self._cache()
+        self._run(cache, pool, make_req("r1", [self.HEAD_A, self.TAIL]), 100)
+        req = make_req("r2", [self.HEAD_A, self.HEAD_C, self.TAIL], req_pool_idx=1)
+        req.sub_context_register_only = True
+        req.init_next_round_input(cache)
+
+        self.assertEqual(req.prefix_indices.tolist(), list(range(100, 140)))
+        self.assertIsNone(req.sub_context_layout)
+
+    def test_its_blocks_are_registered_and_copied_by_later_requests(self):
+        cache, pool, _ = self._cache()
+        first = make_req("r1", [self.HEAD_B, self.TAIL])
+        first.sub_context_register_only = True
+        self._run(cache, pool, first, 100)
+        self.assertEqual(self._starts(cache, self.TAIL), [10])
+
+        later = make_req("r2", [self.HEAD_C, self.TAIL], req_pool_idx=1)
+        later.init_next_round_input(cache)
+        self.addCleanup(later.release_sub_context_rotated_slots, cache)
+        self.addCleanup(later.release_sub_context_match_locks, cache)
+        self.assertEqual([(s, e) for s, e, _ in later.sub_context_layout], [(40, 79)])
+        src, _dst, delta = cache.kv_rotator.calls[-1]
+        self.assertEqual((src, delta), (list(range(110, 149)), 30))
+
+
 class TestDocSpans(unittest.TestCase):
     """Document spans: validity, the block ends they force, and how a run lies on them."""
 

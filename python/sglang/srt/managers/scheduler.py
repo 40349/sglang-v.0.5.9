@@ -1673,6 +1673,7 @@ class Scheduler(
                 sub_context_ends=recv_req.sub_context_ends,
                 doc_spans=recv_req.doc_spans,
                 doc_block=recv_req.doc_block,
+                sub_context_register_only=recv_req.sub_context_register_only,
                 attn_readers=recv_req.attn_readers,
             )
             req.tokenizer = self.tokenizer

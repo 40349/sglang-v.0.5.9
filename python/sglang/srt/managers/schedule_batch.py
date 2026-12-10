@@ -567,6 +567,7 @@ class Req(ReqDllmMixin):
         sub_context_ends: Optional[List[int]] = None,
         doc_spans: Optional[List[List[int]]] = None,
         doc_block: bool = False,
+        sub_context_register_only: bool = False,
         attn_readers: Optional[List[int]] = None,
         routing_key: Optional[str] = None,
         dimensions: Optional[int] = None,
@@ -641,6 +642,9 @@ class Req(ReqDllmMixin):
         # Sub-context: the prompt is one document computed alone; matched on its prefix
         # only and registered as one chunk.
         self.doc_block = doc_block
+        # Sub-context: matched on its prefix only, as a plain request; its blocks are
+        # registered.
+        self.sub_context_register_only = sub_context_register_only
         # Sub-context: token ids whose queries rank the reused tokens by attention,
         # placed after the prompt in that pass only. None: the computed tokens' queries.
         self.attn_readers = attn_readers
@@ -1299,7 +1303,9 @@ class Req(ReqDllmMixin):
         with host_timer.record("scan_index"):
             found_runs = (
                 []
-                if self.sub_context_index_declined or self.doc_block
+                if self.sub_context_index_declined
+                or self.doc_block
+                or self.sub_context_register_only
                 else index.scan(
                     self.fill_ids, self.extra_key, min_end=exact + index.min_chunk_tokens
                 )

@@ -1080,6 +1080,7 @@ class TokenizerManager(TokenizerCommunicatorMixin, TokenizerManagerMultiItemMixi
                 sub_context_ends=sub_context_ends,
                 doc_spans=doc_spans,
                 doc_block=obj.doc_block,
+                sub_context_register_only=obj.sub_context_register_only,
                 attn_readers=attn_readers,
                 routing_key=obj.routing_key,
                 need_wait_for_image=obj.need_wait_for_image,
