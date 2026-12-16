@@ -101,14 +101,19 @@ TOPK_TAIL_LAST_ONLY = bool(_tail) and _tail.group(1) == "last"
 # those tokens, then the mean over the score layers (InfoFlowKV's score). It is read
 # from a first pass that recomputes no reused token past TOPK_LAYER and stops after
 # the last score layer; the prefill then runs again, recomputing the top-ranked ones.
+# "attn-think": "attn", and the chat path sends the previous <think> as a request's
+# attn_readers, whose attention is then the one read.
 TOPK_SCORE = os.environ.get("SGLANG_SUBCTX_TOPK_SCORE", "")
-_score = re.fullmatch(r"attn([1-9][0-9]*)?", TOPK_SCORE)
+_score = re.fullmatch(r"attn([1-9][0-9]*|-think)?", TOPK_SCORE)
 if TOPK_SCORE and _score is None:
     raise ValueError(
-        f"SGLANG_SUBCTX_TOPK_SCORE={TOPK_SCORE!r}; want attn or attnN, e.g. attn16"
+        f"SGLANG_SUBCTX_TOPK_SCORE={TOPK_SCORE!r}; want attn, attnN (e.g. attn16) or "
+        "attn-think"
     )
+# Whether the chat path sends the previous <think> as attn_readers.
+CHAT_THINK_READERS = TOPK_SCORE == "attn-think"
 # Computed tokens whose attention is read, counted back from the prompt end; 0: all.
-ATTN_READERS = int(_score.group(1) or 0) if _score else 0
+ATTN_READERS = int(_score.group(1) or 0) if _score and not CHAT_THINK_READERS else 0
 
 # Score layers of TOPK_SCORE, "first-last" inclusive. Empty: the layers at the relative
 # depth of InfoFlowKV's 22-25 of 40 (``attn_score_layers``).

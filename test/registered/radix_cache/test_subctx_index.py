@@ -435,6 +435,51 @@ class TestCdcSplit(unittest.TestCase):
         _, full = self.split([others[0], others[1], passage, others[2]])
         self.assertTrue(set(own) <= {tuple(s) for s in full})
 
+    def think(self, messages, limit=8192, opening=""):
+        """``_previous_think`` of the rendered ``messages``, decoded; ``opening`` ends the
+        generation prompt."""
+        ids = self.tok.apply_chat_template(
+            messages,
+            tokenize=False,
+            add_generation_prompt=True,
+            chat_template="{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}"
+            "<|im_end|>\n{% endfor %}<|im_start|>assistant\n" + opening,
+        )
+        ids = self.tok.encode(ids, add_special_tokens=False)
+        chat = object.__new__(self.serving_chat.OpenAIServingChat)
+        chat.tokenizer_manager = SimpleNamespace(
+            tokenizer=self.tok, server_args=SimpleNamespace(chunked_prefill_size=limit)
+        )
+        chat._message_start_probed = False
+        chat._message_start_id = None
+        got = chat._previous_think(ids)
+        return None if got is None else self.tok.decode(got)
+
+    def test_previous_think_is_the_last_assistant_messages(self):
+        user = {"role": "user", "content": "q <think>not this</think>"}
+        one = {"role": "assistant", "content": "<think>\nfirst\n</think>\ncall 1"}
+        two = {"role": "assistant", "content": "<think>\nsecond one\n</think>\ncall 2"}
+        bare = {"role": "assistant", "content": "no tags"}
+        unclosed = {"role": "assistant", "content": "<think>\ncut off"}
+        self.assertIsNone(self.think([user]))
+        self.assertEqual(self.think([user, one, user, two, user]), "\nsecond one\n")
+        self.assertIsNone(self.think([user, one, user, bare, user]))
+        self.assertEqual(self.think([user, one, user, unclosed, user]), "\ncut off")
+        marked = {"role": "user", "content": "<|im_start|>" + self.text(3000)}
+        self.assertEqual(self.think([user, one, marked]), "\nfirst\n")
+        self.assertEqual(self.think([user, one, user], opening="<think>\n"), "\nfirst\n")
+
+    def test_previous_think_keeps_its_last_tokens_over_the_limit(self):
+        words = self.text(50)
+        msgs = [
+            {"role": "user", "content": "q"},
+            {"role": "assistant", "content": f"<think>{words}</think>call"},
+            {"role": "user", "content": "r"},
+        ]
+        got = self.think(msgs, limit=10)
+        self.assertEqual(len(self.tok.encode(got, add_special_tokens=False)), 10)
+        self.assertTrue(words.endswith(got))
+
     def test_a_text_prompt_is_not_split(self):
         chat = object.__new__(self.serving_chat.OpenAIServingChat)
         msgs = [{"role": "user", "content": self.text(300)}]

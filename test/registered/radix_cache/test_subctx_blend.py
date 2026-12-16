@@ -130,7 +130,7 @@ class ToyModel:
         row = 0
         for b, n in enumerate(meta.lens):
             slots = fb.req_to_token_pool.req_to_token[
-                fb.req_pool_indices_cpu[b], : fb.seq_lens_cpu[b]
+                fb.req_pool_indices[b], : fb.seq_lens_cpu[b]
             ]
             keys, values = pool.k_buffer[i][slots], pool.v_buffer[i][slots]
             qp = meta.q_positions[row : row + n]
@@ -196,7 +196,9 @@ class FakeRunner:
     def __init__(self, model, allocator=None):
         self.model = model
         self.model_config = SimpleNamespace(num_hidden_layers=NUM_LAYERS)
-        self.attn_backend = SimpleNamespace(init_forward_metadata=init_attn_metadata)
+        self.attn_backend = SimpleNamespace(
+            init_forward_metadata=init_attn_metadata, req_to_token=None
+        )
         self.token_to_kv_pool_allocator = allocator or FakeAllocator()
 
 
@@ -272,7 +274,7 @@ def reference(model, ids):
         positions=torch.arange(n),
         extend_seq_lens_cpu=[n],
         seq_lens_cpu=[n],
-        req_pool_indices_cpu=[0],
+        req_pool_indices=torch.tensor([0]),
         residual=None,
     )
     init_attn_metadata(fb)
@@ -356,7 +358,7 @@ class Scenario:
             seq_lens=torch.tensor([len(r.fill_ids) for r in reqs]),
             seq_lens_cpu=torch.tensor([len(r.fill_ids) for r in reqs]),
             seq_lens_sum=sum(len(r.fill_ids) for r in reqs),
-            req_pool_indices_cpu=[r.req_pool_idx for r in reqs],
+            req_pool_indices=torch.tensor([r.req_pool_idx for r in reqs]),
             hidden_states=None,
             residual=None,
             subctx_blend_plan=self.plan,
@@ -804,16 +806,18 @@ class TestProbeReaders(unittest.TestCase):
                 self.scores(probed, "r1"), self.scores(plain, "r1")
             )
 
-    def test_probe_slots_are_freed_and_nothing_else_differs_from_a_handed_score(self):
+    def test_the_probe_leaves_its_slots_only_and_nothing_else_differs_from_a_handed_score(
+        self,
+    ):
         with attn("attn", "2-3"):
             sc = Scenario(probe_batch(), [0.25], 1)
         self.assertEqual(sc.allocator.allocs, [len(READERS)])
-        self.assertEqual(len(sc.allocator.frees), 1)
+        # Left to the scheduler (``process_batch_result``).
+        self.assertEqual(sc.allocator.frees, [])
         self.assertEqual(
-            sc.allocator.frees[0].tolist(),
+            sc.plan.probe_slots.tolist(),
             list(range(PROBE_SLOT0, PROBE_SLOT0 + len(READERS))),
         )
-        self.assertIsNone(sc.plan.probe_slots)
         handed = Scenario(
             attn_batch(), [0.25], 1, external_score=sc.plan.external_score.clone()
         )
@@ -832,12 +836,40 @@ class TestProbeReaders(unittest.TestCase):
         self.assertEqual(sc.fb.input_ids.tolist(), handed.fb.input_ids.tolist())
         self.assertEqual(sc.fb.seq_lens_cpu.tolist(), handed.fb.seq_lens_cpu.tolist())
         for req in sc.reqs:
-            n = len(req.fill_ids)
+            # The whole line: the probe writes nothing past the request's end either.
             rows = [
-                s.batch.req_to_token_pool.req_to_token[req.req_pool_idx, :n].tolist()
+                s.batch.req_to_token_pool.req_to_token[req.req_pool_idx].tolist()
                 for s in (sc, handed)
             ]
             self.assertEqual(rows[0], rows[1])
+
+    def test_the_scheduler_frees_the_slots_after_the_prefill_is_processed(self):
+        from sglang.srt.managers.scheduler import Scheduler
+        from sglang.srt.managers.utils import GenerationBatchResult
+
+        order = []
+        me = SimpleNamespace(
+            is_generation=True,
+            process_batch_result_prefill=lambda b, r: order.append("prefill"),
+            token_to_kv_pool_allocator=SimpleNamespace(
+                free=lambda s: order.append(s.tolist())
+            ),
+            log_batch_result_stats=lambda b, r: None,
+            _maybe_clear_mm_inputs=lambda b: None,
+            maybe_send_health_check_signal=lambda: None,
+        )
+        batch = SimpleNamespace(
+            forward_mode=SimpleNamespace(
+                is_decode=lambda: False, is_extend=lambda: True
+            ),
+            is_dllm=lambda: False,
+        )
+        for slots, want in ((torch.tensor([5, 6]), ["prefill", [5, 6]]), (None, ["prefill"])):
+            order.clear()
+            result = GenerationBatchResult(subctx_probe_slots=slots)
+            Scheduler.process_batch_result(me, batch, result)
+            self.assertEqual(order, want)
+            self.assertIsNone(result.subctx_probe_slots)
 
     def test_readers_past_the_last_position_are_cut(self):
         with attn("attn", "2-3"):

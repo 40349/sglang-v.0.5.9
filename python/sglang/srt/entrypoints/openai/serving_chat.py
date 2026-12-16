@@ -58,6 +58,7 @@ from sglang.srt.mem_cache.subctx_index import cut_points
 from sglang.srt.utils.subctx_config import (
     CDC_MAX_TOKENS,
     CDC_TARGET_TOKENS,
+    CHAT_THINK_READERS,
     DISABLE_SUBCONTEXT,
     MIN_CHUNK_TOKENS,
 )
@@ -348,6 +349,7 @@ class OpenAIServingChat(OpenAIServingBase):
             extra_key=self._compute_extra_key(request),
             sub_context_ends=processed_messages.sub_context_ends,
             doc_spans=processed_messages.doc_spans,
+            attn_readers=processed_messages.attn_readers,
             require_reasoning=self._get_reasoning_from_request(request),
             priority=request.priority,
             routing_key=self.extract_routing_key(raw_request),
@@ -522,6 +524,48 @@ class OpenAIServingChat(OpenAIServingBase):
             )
         return out or None
 
+    def _previous_think(self, prompt_ids: List[int]) -> Optional[List[int]]:
+        """The last <think> body of the last assistant message with content in
+        ``prompt_ids``: the tokens between <think> and </think>, to the message's end
+        when it is not closed. A message still open at the prompt's end is not looked
+        at. Its last ``chunked_prefill_size`` tokens when longer. None without one.
+        """
+        marker = self._message_start_token()
+        tokenizer = self.tokenizer_manager.tokenizer
+        vocab = tokenizer.get_added_vocab()
+        open_id, close_id = vocab.get("<think>"), vocab.get("</think>")
+        if marker is None or open_id is None or close_id is None:
+            return None
+        ids = prompt_ids if isinstance(prompt_ids, list) else list(prompt_ids)
+        end_id = vocab.get("<|im_end|>")
+        b = len(ids)
+        for a in range(len(ids) - 1, -1, -1):
+            if ids[a] != marker:
+                continue
+            # The role line: a few tokens, up to the first newline.
+            head = a + 1
+            while head < min(b, a + 8) and "\n" not in tokenizer.decode(ids[a + 1 : head + 1]):
+                head += 1
+            role = tokenizer.decode(ids[a + 1 : head + 1]).strip()
+            body = ids[head + 1 : b]
+            last, b = b == len(ids), a
+            if end_id in body:
+                body = body[: body.index(end_id)]
+            elif last:
+                continue
+            if role != "assistant" or not body:
+                continue
+            if open_id not in body:
+                return None
+            think = body[len(body) - body[::-1].index(open_id) :]
+            if close_id in think:
+                think = think[: think.index(close_id)]
+            limit = self.tokenizer_manager.server_args.chunked_prefill_size
+            if limit and limit > 0:
+                think = think[-limit:]
+            return think or None
+        return None
+
     @host_timer.timed("tpl_render")
     def _apply_jinja_template(
         self,
@@ -534,6 +578,7 @@ class OpenAIServingChat(OpenAIServingBase):
         prompt_ids = []
         sub_context_ends = None
         doc_spans = None
+        attn_readers = None
         openai_compatible_messages = []
         image_data = []
         video_data = []
@@ -682,6 +727,8 @@ class OpenAIServingChat(OpenAIServingBase):
                     doc_spans = self._compute_doc_spans(
                         openai_compatible_messages, prompt_ids, request.doc_spans
                     )
+                if sub_context_ends is not None and CHAT_THINK_READERS:
+                    attn_readers = self._previous_think(prompt_ids)
 
         stop = request.stop
         image_data = image_data if image_data else None
@@ -698,6 +745,7 @@ class OpenAIServingChat(OpenAIServingBase):
             stop=stop,
             sub_context_ends=sub_context_ends,
             doc_spans=doc_spans,
+            attn_readers=attn_readers,
         )
 
     def _apply_conversation_template(

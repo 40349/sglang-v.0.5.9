@@ -271,7 +271,7 @@ class GenerateReqInput(BaseReq, APIServingTimingMixin):
     # Token ids placed after the prompt's end in the pass that ranks the reused tokens
     # by attention (SGLANG_SUBCTX_TOPK_SCORE): their queries are the ones read there,
     # instead of the computed tokens'. They are not part of the prompt or its cache.
-    # Refused with overlap scheduling on; dropped under SGLANG_DISABLE_SUBCONTEXT=1.
+    # Dropped under SGLANG_DISABLE_SUBCONTEXT=1.
     attn_readers: Optional[List[int]] = None
 
     # Routing key for routing-key schedule policy

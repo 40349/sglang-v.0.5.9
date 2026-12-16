@@ -779,6 +779,7 @@ class Scheduler(
         from sglang.srt.mem_cache.subctx_index import SubContextIndex
         from sglang.srt.utils.subctx_config import (
             ATTN_READERS,
+            CHAT_THINK_READERS,
             MIN_CHUNK_TOKENS,
             TOPK_RATIOS,
             TOPK_SCORE,
@@ -826,6 +827,7 @@ class Scheduler(
             ranking = (
                 f", ranked by the attention of {readers} computed tokens at layers "
                 f"{score_layers[0]}-{score_layers[-1]}"
+                + (", of chat requests the previous <think>" if CHAT_THINK_READERS else "")
             )
         logger.info(
             "Sub-context index ENABLED (min chunk %d tokens, requests stored as prefix "
@@ -1773,13 +1775,8 @@ class Scheduler(
         if req.attn_readers:
             from sglang.srt.utils.subctx_config import TOPK_SCORE
 
-            refusal = None
             if not TOPK_SCORE:
-                refusal = "attn_readers needs SGLANG_SUBCTX_TOPK_SCORE"
-            elif self.enable_overlap:
-                refusal = "attn_readers needs --disable-overlap-schedule"
-            if refusal:
-                req.set_finish_with_abort(refusal)
+                req.set_finish_with_abort("attn_readers needs SGLANG_SUBCTX_TOPK_SCORE")
                 self._add_request_to_queue(req)
                 return
 
@@ -2578,6 +2575,9 @@ class Scheduler(
                 batch_result.extend_input_len_per_req = None
                 batch_result.extend_logprob_start_len_per_req = None
 
+            if batch.subctx_blend_plan is not None:
+                batch_result.subctx_probe_slots = batch.subctx_blend_plan.probe_slots
+
             ret = batch_result
         else:  # embedding or reward model
             model_worker_batch = batch.get_model_worker_batch()
@@ -2644,6 +2644,10 @@ class Scheduler(
                 self.process_batch_result_dllm(batch, result)
             else:
                 self.process_batch_result_prefill(batch, result)
+                # The prefill is done on the device here.
+                if self.is_generation and result.subctx_probe_slots is not None:
+                    self.token_to_kv_pool_allocator.free(result.subctx_probe_slots)
+                    result.subctx_probe_slots = None
         elif batch.forward_mode.is_prebuilt():
             self.process_batch_result_prebuilt(batch)
         elif batch.forward_mode.is_idle():

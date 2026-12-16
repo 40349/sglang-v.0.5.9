@@ -30,7 +30,9 @@
 # the prompt end: cdc@0.15+tail10, cdc@0.15+last512. +attn ranks the reused tokens by the
 # attention the computed tokens give them at layers ATTN_LAYERS instead of by key change,
 # +attnN by that of the last N computed tokens, read from a first pass that recomputes
-# none of them: cdc@0.15+attn, cdc@0.15+attn16.
+# none of them: cdc@0.15+attn, cdc@0.15+attn16. +attn-think by that of the previous
+# <think>, read again after the prompt's end in that pass (chat requests; one without it
+# as +attn): cdc@0.15+attn-think.
 #
 # DOCS=isolated (any arm but off) computes each document a request marks (doc_spans)
 # alone, from position 0, and reuses that copy rotated into place; the arm's recompute
@@ -183,17 +185,17 @@ case "$NAME" in
   *) echo "REFUSING: unknown ARM='$ARM'; want off, cdc or cdc@ratio"; exit 1 ;;
 esac
 SCORE=
-if [[ "$TAIL" =~ ^attn([1-9][0-9]*)?$ ]]; then
+if [[ "$TAIL" =~ ^attn([1-9][0-9]*|-think)?$ ]]; then
   SCORE=$TAIL
   TAIL=
   awk -v rs="$RATIO" 'BEGIN { exit !(rs !~ /,/ && rs > 0) }' || {
-    echo "REFUSING: ARM=$ARM: want cdc@ratio+attn or cdc@ratio+attnN, one ratio in (0, 1]"
+    echo "REFUSING: ARM=$ARM: want cdc@ratio+attn, +attnN or +attn-think, one ratio in (0, 1]"
     exit 1; }
 fi
 if [ -n "$TAIL" ]; then
   [[ "$TAIL" =~ ^(tail|last)[1-9][0-9]*$ ]] && awk -v rs="$RATIO" \
       'BEGIN { split(rs, r, ","); exit !(r[1] > 0 && r[1] < 1) }' || {
-    echo "REFUSING: ARM=$ARM: want cdc@ratio+tailN, cdc@ratio+lastN (ratio in (0, 1)) or cdc@ratio+attn[N]"
+    echo "REFUSING: ARM=$ARM: want cdc@ratio+tailN, cdc@ratio+lastN (ratio in (0, 1)), cdc@ratio+attn[N] or cdc@ratio+attn-think"
     exit 1; }
 fi
 if [ -n "${ATTN_LAYERS:-}" ]; then

@@ -24,6 +24,7 @@ import threading
 import time
 from collections import defaultdict
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Callable, List, Optional, Tuple, Union
 
 import torch
@@ -2401,8 +2402,8 @@ class ModelRunner(ModelRunnerKVCacheMixin):
         """Per reused row of ``plan``, its ``AttnScore``: from a pass that keeps no reused
         row at the scored layer and stops after the last score layer, followed by the
         plan's probe rows (``take_probe_slots``). The batch is restored for the prefill
-        that follows; the rows it writes are all written again there, and the probe
-        rows' slots are freed."""
+        that follows; the rows it writes are all written again there. The probe rows'
+        slots stay on the plan; the scheduler frees them once the forward is done."""
         from sglang.srt.mem_cache.subctx_blend import AttnScore, attach_attn_score
 
         layers = list(
@@ -2428,6 +2429,8 @@ class ModelRunner(ModelRunnerKVCacheMixin):
                 "seq_lens",
                 "seq_lens_cpu",
                 "seq_lens_sum",
+                "req_pool_indices",
+                "req_to_token_pool",
             )
         }
         hooks = attach_attn_score(self.model, score)
@@ -2453,9 +2456,6 @@ class ModelRunner(ModelRunnerKVCacheMixin):
             plan.keep_counts = keep_counts
             for name, value in saved.items():
                 setattr(forward_batch, name, value)
-            if probe_slots is not None:
-                plan.probe_slots = None
-                self.token_to_kv_pool_allocator.free(probe_slots)
         forward_batch.hidden_states = None
         forward_batch.residual = None
         for i in range(plan.batch_size):
@@ -2479,10 +2479,13 @@ class ModelRunner(ModelRunnerKVCacheMixin):
         self, forward_batch: ForwardBatch, plan, score, slots: torch.Tensor, end: int
     ) -> None:
         """Run each request's probe rows through layers ``[0, end)``: its
-        ``plan.reader_ids`` at positions seq_len onward, their K/V in ``slots``, entered
-        in ``req_to_token`` past the request's end."""
-        req_to_token = forward_batch.req_to_token_pool.req_to_token
+        ``plan.reader_ids`` at positions seq_len onward, their K/V in ``slots``. The rows
+        read through a table of their own, one line per request: its ``req_to_token``
+        up to its end, then its probe slots."""
         device = slots.device
+        lens = [s + n for s, n in zip(plan.seq_lens, score.probe_counts)]
+        lines = torch.tensor(plan.req_pool_indices, dtype=torch.int64, device=device)
+        table = forward_batch.req_to_token_pool.req_to_token[lines, : max(lens)]
         ids: List[int] = []
         positions: List[int] = []
         cursor = 0
@@ -2492,11 +2495,13 @@ class ModelRunner(ModelRunnerKVCacheMixin):
             seq_len = plan.seq_lens[i]
             ids.extend(plan.reader_ids[i][:n])
             positions.extend(range(seq_len, seq_len + n))
-            req_to_token[plan.req_pool_indices[i], seq_len : seq_len + n] = slots[
-                cursor : cursor + n
-            ].to(req_to_token.dtype)
+            table[i, seq_len : seq_len + n] = slots[cursor : cursor + n].to(table.dtype)
             cursor += n
-        lens = [s + n for s, n in zip(plan.seq_lens, score.probe_counts)]
+        score.probe_table = table
+        forward_batch.req_to_token_pool = SimpleNamespace(req_to_token=table)
+        forward_batch.req_pool_indices = torch.arange(
+            plan.batch_size, device=device, dtype=forward_batch.req_pool_indices.dtype
+        )
         forward_batch.input_ids = torch.tensor(
             ids, dtype=forward_batch.input_ids.dtype
         ).to(device, non_blocking=True)
@@ -2512,7 +2517,12 @@ class ModelRunner(ModelRunnerKVCacheMixin):
         )
         forward_batch.seq_lens_sum = sum(lens)
         self._set_extend_lens(forward_batch, list(score.probe_counts))
-        self.attn_backend.init_forward_metadata(forward_batch)
+        shared = self.attn_backend.req_to_token
+        self.attn_backend.req_to_token = table
+        try:
+            self.attn_backend.init_forward_metadata(forward_batch)
+        finally:
+            self.attn_backend.req_to_token = shared
         forward_batch.hidden_states = None
         forward_batch.residual = None
         self.model.forward_split_prefill(

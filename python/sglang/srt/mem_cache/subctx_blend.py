@@ -83,6 +83,7 @@ class BlendPlan:
     reader_ids: Optional[List[List[int]]] = None
     # Per request: the rows of ``reader_ids`` that run, after its end; and one KV slot
     # per such row, request after request. Set by ``take_probe_slots``; None: none run.
+    # The scheduler frees the slots once the prefill is done.
     probe_counts: Optional[List[int]] = None
     probe_slots: Optional[torch.Tensor] = None
 
@@ -344,6 +345,8 @@ class AttnScore:
         self.probe_counts = [0] * plan.batch_size
         # Whether the queries ``add`` is fed are the probe rows'.
         self.probing = False
+        # With ``probing``: per request, the slot of each position, probe rows included.
+        self.probe_table: Optional[torch.Tensor] = None
         # Per request: the reader rows of the last layer added.
         self.reader_counts = [0] * plan.batch_size
 
@@ -351,7 +354,7 @@ class AttnScore:
         """Add score layer ``layer_id``. ``q`` [rows, heads, dim] holds the post-RoPE
         queries of the rows running: ``plan.rows``, or with ``probing`` the probe rows.
         This layer's keys of every position they see are in the pool, through
-        ``req_to_token``. Other layers are ignored."""
+        ``req_to_token``, or with ``probing`` ``probe_table``. Other layers are ignored."""
         if layer_id not in self.layers:
             return
         plan = self.plan
@@ -383,7 +386,10 @@ class AttnScore:
             else:
                 key_len = seq_len
                 qpos = plan.rows[first : first + n_read] + shift
-            slots = self.req_to_token[plan.req_pool_indices[i], :key_len].long()
+            if self.probing:
+                slots = self.probe_table[i, :key_len].long()
+            else:
+                slots = self.req_to_token[plan.req_pool_indices[i], :key_len].long()
             k = keys_all[slots].to(dtype)
             hkv = k.shape[1]
             qr = q[first : first + n_read].to(dtype)

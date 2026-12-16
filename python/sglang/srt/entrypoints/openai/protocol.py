@@ -1387,6 +1387,9 @@ class MessageProcessingResult:
     # Sub-context: ``[start, end)`` token spans of the documents in prompt_ids. None
     # when the request marks none or the prompt was not split.
     doc_spans: Optional[List[List[int]]] = None
+    # Sub-context: token ids whose attention ranks the reused tokens
+    # (``GenerateReqInput.attn_readers``). None: the computed tokens'.
+    attn_readers: Optional[List[int]] = None
 
 
 class ToolCallProcessingResult(NamedTuple):
