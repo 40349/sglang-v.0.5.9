@@ -101,19 +101,38 @@ TOPK_TAIL_LAST_ONLY = bool(_tail) and _tail.group(1) == "last"
 # those tokens, then the mean over the score layers (InfoFlowKV's score). It is read
 # from a first pass that recomputes no reused token past TOPK_LAYER and stops after
 # the last score layer; the prefill then runs again, recomputing the top-ranked ones.
-# "attn-think": "attn", and the chat path sends the previous <think> as a request's
-# attn_readers, whose attention is then the one read.
+# "attn-think": "attn", and the chat path sends the previous <think>, else the first user
+# message, as a request's attn_readers, whose attention is then the one read.
+# "attn-dec": no first pass; a reused token is ranked by the score its source slot holds:
+# that of the first ATTN_DEC_READERS tokens of the first reply decoded after the source's
+# token, recorded as that reply is decoded (``AttnRecord``); 0 for a source no reply read.
 TOPK_SCORE = os.environ.get("SGLANG_SUBCTX_TOPK_SCORE", "")
-_score = re.fullmatch(r"attn([1-9][0-9]*|-think)?", TOPK_SCORE)
+_score = re.fullmatch(r"attn([1-9][0-9]*|-think|-dec)?", TOPK_SCORE)
 if TOPK_SCORE and _score is None:
     raise ValueError(
-        f"SGLANG_SUBCTX_TOPK_SCORE={TOPK_SCORE!r}; want attn, attnN (e.g. attn16) or "
-        "attn-think"
+        f"SGLANG_SUBCTX_TOPK_SCORE={TOPK_SCORE!r}; want attn, attnN (e.g. attn16), "
+        "attn-think or attn-dec"
     )
-# Whether the chat path sends the previous <think> as attn_readers.
+# Whether the chat path sends the previous <think>, else the first user message, as
+# attn_readers.
 CHAT_THINK_READERS = TOPK_SCORE == "attn-think"
+# Whether the score is the one recorded while the replies are decoded.
+ATTN_DECODE = TOPK_SCORE == "attn-dec"
+if ATTN_DECODE and DOCS_ISOLATED:
+    raise ValueError(
+        "SGLANG_SUBCTX_TOPK_SCORE=attn-dec reads a document's score at the copy computed "
+        "alone, which no reply reads; unset SGLANG_SUBCTX_DOCS"
+    )
 # Computed tokens whose attention is read, counted back from the prompt end; 0: all.
-ATTN_READERS = int(_score.group(1) or 0) if _score and not CHAT_THINK_READERS else 0
+ATTN_READERS = (
+    int(_score.group(1) or 0)
+    if _score and not CHAT_THINK_READERS and not ATTN_DECODE
+    else 0
+)
+# With ATTN_DECODE: decoded tokens per reply whose queries are kept, from its first on.
+ATTN_DEC_READERS = 1024
+# With ATTN_DECODE: requests recorded at once; a request past them records nothing.
+ATTN_DEC_LANES = 32
 
 # Score layers of TOPK_SCORE, "first-last" inclusive. Empty: the layers at the relative
 # depth of InfoFlowKV's 22-25 of 40 (``attn_score_layers``).
@@ -426,5 +445,11 @@ def topk_unsupported_reason(model_runner) -> Optional[str]:
         )
     if args.enable_lora:
         return "the LoRA backend sizes its batch from extend_num_tokens"
+
+    if ATTN_DECODE and args.enable_mixed_chunk:
+        return (
+            "SGLANG_SUBCTX_TOPK_SCORE=attn-dec records the queries of decode batches, and "
+            "a mixed chunk decodes inside an extend batch (drop --enable-mixed-chunk)"
+        )
 
     return None

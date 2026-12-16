@@ -23,6 +23,15 @@ Checked for SGLANG_SUBCTX_TOPK_SCORE (attention ranking):
   same scores, and the top scorers are the ones recomputed; at ratio 1.0 it is a full
   prefill.
 
+Checked for SGLANG_SUBCTX_TOPK_SCORE=attn-dec (AttnRecord):
+
+- a finished request's score is the toy model's own attention from its decoded rows,
+  per the formula, written into the prompt's unread slots only,
+- a decode stores only the rows of requests with a lane, within the reader limit, and
+  not padded; lanes run out and come back, a retracted request keeps its lane,
+- the plan ranks each reused row by its source slot's score, 0 where unread, and the
+  prefill runs no first pass: it equals a prefill handed those scores.
+
 Checked for SGLANG_SUBCTX_TOPK_TAIL and the K/V records (subctx_kv_dev):
 
 - the forced rows are the last N of each position-contiguous reused run, or of the last,
@@ -49,8 +58,8 @@ from unittest import mock
 
 import torch
 
-from sglang.srt.managers.schedule_batch import Req
-from sglang.srt.mem_cache.subctx_blend import build_plan, take_probe_slots
+from sglang.srt.managers.schedule_batch import FINISH_LENGTH, Req
+from sglang.srt.mem_cache.subctx_blend import AttnRecord, build_plan, take_probe_slots
 from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.utils import subctx_config, subctx_kv_dev
@@ -312,11 +321,13 @@ class Scenario:
         record_att=False,
         external_score=None,
         allocator=None,
+        tree_cache=None,
     ):
         self.model = ToyModel(seed)
         self.allocator = allocator or FakeAllocator()
         self.reqs = reqs
         self.batch, out_cache_loc = lay_out(reqs)
+        self.batch.tree_cache = tree_cache
         self.kv = FakeKVPool()
         self.refs = [reference(self.model, r.fill_ids) for r in reqs]
         if record_att:
@@ -757,6 +768,378 @@ class TestAttnScore(unittest.TestCase):
         self.assertEqual(list(subctx_config.attn_score_layers(48)), [26, 27, 28, 29, 30])
         self.assertEqual(list(subctx_config.attn_score_layers(40)), [22, 23, 24, 25])
         self.assertEqual(list(subctx_config.attn_score_layers(36)), [20, 21, 22, 23])
+
+
+REC_LAYERS = [2, 3]
+
+
+class QCapture:
+    """Takes the queries ``ToyModel.layer`` hands to ``subctx_attn_score``."""
+
+    def __init__(self):
+        self.q = {}
+
+    def add(self, layer, q, _scaling):
+        self.q[layer] = q.clone()
+
+
+def full_pass(model, ids):
+    """A prefill of ``ids`` from position 0, slot p at position p: the KV pool, each
+    layer's queries, and each layer's attention."""
+    n = len(ids)
+    pool = FakeKVPool()
+    r2t = FakeReqToTokenPool()
+    r2t.req_to_token[0, :n] = torch.arange(n)
+    cap = QCapture()
+    model.att_log = {}
+    fb = SimpleNamespace(
+        token_to_kv_pool=pool,
+        req_to_token_pool=r2t,
+        out_cache_loc=torch.arange(n),
+        positions=torch.arange(n),
+        extend_seq_lens_cpu=[n],
+        seq_lens_cpu=[n],
+        req_pool_indices=torch.tensor([0]),
+        residual=None,
+        subctx_attn_score=cap,
+    )
+    init_attn_metadata(fb)
+    model.forward_split_prefill(torch.tensor(ids), torch.arange(n), fb, (0, NUM_LAYERS))
+    return pool, cap.q, model.att_log
+
+
+def make_record(pool=None, lanes=2, readers=8):
+    rec = AttnRecord(
+        num_slots=NUM_SLOTS,
+        num_req_slots=4,
+        layers=REC_LAYERS,
+        heads=NUM_HEADS,
+        head_dim=HEAD_DIM,
+        lanes=lanes,
+        readers=readers,
+        key_buffer=(pool or FakeKVPool()).get_key_buffer,
+        dtype=DTYPE,
+        device="cpu",
+    )
+    rec.scaling = {layer: HEAD_DIM**-0.5 for layer in REC_LAYERS}
+    return rec
+
+
+def decode_batch(rows, positions, slots):
+    return SimpleNamespace(
+        forward_mode=SimpleNamespace(is_decode=lambda: True),
+        req_pool_indices=torch.tensor(rows),
+        positions=torch.tensor(positions),
+        out_cache_loc=torch.tensor(slots),
+    )
+
+
+def decoded_req(prompt, n_out, req_pool_idx=0):
+    """A request with a ``prompt``-token prompt that has sampled ``n_out`` tokens."""
+    req = make_req(prompt, [], req_pool_idx=req_pool_idx)
+    req.sub_context_layout = None
+    req.output_ids = list(range(200, 200 + n_out))
+    return req
+
+
+class TestAttnRecord(unittest.TestCase):
+    PROMPT, N_OUT = 20, 7
+    ROW = 2
+
+    def slot(self, p):
+        """The KV slot of position ``p``: reversed, 300 on."""
+        return 300 + self.PROMPT + self.N_OUT - 2 - p
+
+    def run_request(self, preset=None, readers=8):
+        """Prefill, decode N_OUT - 1 fed tokens and finish one request, in
+        req_to_token row ROW with position p in ``slot(p)``; ``preset``: position ->
+        score its slot already holds."""
+        model = ToyModel(3)
+        ids = list(range(1, self.PROMPT + self.N_OUT))
+        pool, q, att = full_pass(model, ids)
+        slots = torch.tensor([self.slot(p) for p in range(len(ids))])
+        moved = FakeKVPool()
+        for layer in range(NUM_LAYERS):
+            moved.k_buffer[layer][slots] = pool.k_buffer[layer][: len(ids)]
+        rec = make_record(moved, readers=readers)
+        for p, value in (preset or {}).items():
+            rec.slot_score[self.slot(p)] = value
+        req = decoded_req(self.PROMPT, self.N_OUT, req_pool_idx=self.ROW)
+        rec.start([req])
+        for j in range(self.N_OUT - 1):
+            p = self.PROMPT + j
+            fb = decode_batch([self.ROW], [p], [self.slot(p)])
+            for layer in REC_LAYERS:
+                rec.write_queries(layer, q[layer][p : p + 1], fb)
+        req.finished_reason = FINISH_LENGTH(self.N_OUT)
+        r2t = FakeReqToTokenPool().req_to_token
+        r2t[self.ROW, : len(ids)] = slots
+        rec.finish(req, r2t)
+        return rec, att, req
+
+    def score_at(self, rec, positions):
+        return rec.slot_score[torch.tensor([self.slot(p) for p in positions])]
+
+    def expected(self, att, readers):
+        n = min(readers, self.N_OUT - 1)
+        rows = slice(self.PROMPT, self.PROMPT + n)
+        want = torch.zeros(self.PROMPT, dtype=DTYPE)
+        for layer in REC_LAYERS:
+            (_b, _qp, a), = att[layer]
+            want += a[:, rows, : self.PROMPT].mean(0).square().sum(0).sqrt() / len(
+                REC_LAYERS
+            )
+        return want
+
+    def test_score_is_the_attention_of_the_decoded_rows(self):
+        for readers in (8, 3):
+            rec, att, req = self.run_request(readers=readers)
+            want = self.expected(att, readers)
+            got = self.score_at(rec, range(self.PROMPT)).double()
+            torch.testing.assert_close(got, want, rtol=1e-6, atol=0)
+            self.assertTrue(bool((got > 0).all()))
+            # The reply's own slots, and every other slot, wait for a later reply.
+            self.assertEqual(int(rec.slot_score.isnan().sum()), NUM_SLOTS - self.PROMPT)
+            self.assertEqual(req.attn_record_lane, -1)
+            self.assertEqual(sorted(rec.free_lanes), [0, 1])
+
+    def test_slots_a_reply_already_read_keep_their_score(self):
+        rec, att, _req = self.run_request(preset={0: 7.0, 5: 3.0})
+        want = self.expected(att, 8)
+        self.assertEqual(self.score_at(rec, [0, 5]).tolist(), [7.0, 3.0])
+        for p in (1, 4, 6, self.PROMPT - 1):
+            got = float(self.score_at(rec, [p])[0])
+            self.assertTrue(math.isclose(got, float(want[p]), rel_tol=1e-6))
+
+    def test_a_decode_stores_only_recorded_rows_and_marks_its_slots_unread(self):
+        rec = make_record(lanes=2, readers=4)
+        a, b, c, d = (decoded_req(10, 1, req_pool_idx=i) for i in range(4))
+        rec.start([a, c, d])  # lanes 0, 1; d finds none
+        self.assertEqual((a.attn_record_lane, c.attn_record_lane, d.attn_record_lane), (0, 1, -3))
+        self.assertEqual(rec.no_lane, 1)
+        rec.slot_score[:] = 1.0
+        q = torch.arange(1, 5, dtype=DTYPE)[:, None, None].expand(4, NUM_HEADS, HEAD_DIM)
+        # a: index 1; b: never started (no lane); c: index 4 = readers; d: no lane.
+        fb = decode_batch([0, 1, 2, 3], [11, 13, 14, 12], [50, 51, 52, 53])
+        rec.write_queries(REC_LAYERS[0], q, fb)
+        lanes = rec.queries[:2]
+        self.assertTrue(bool((lanes[0, 1, 0] == 1).all()))
+        self.assertEqual(int((lanes != 0).sum()), NUM_HEADS * HEAD_DIM)
+        self.assertTrue(bool(rec.slot_score[50:54].isnan().all()))
+        self.assertEqual(int(rec.slot_score.isnan().sum()), 4)
+        # A padded row (slot 0) of a recorded request stores nothing.
+        rec.queries.zero_()
+        rec.write_queries(REC_LAYERS[1], q[:1], decode_batch([0], [12], [0]))
+        self.assertEqual(int((rec.queries[:2] != 0).sum()), 0)
+        # A later score layer leaves the slots alone.
+        rec.slot_score[:] = 1.0
+        rec.write_queries(REC_LAYERS[1], q[:1], decode_batch([0], [12], [60]))
+        self.assertEqual(float(rec.slot_score[60]), 1.0)
+        self.assertTrue(bool((rec.queries[0, 2, 1] == 1).all()))
+
+    def test_lanes_come_back_and_a_retracted_request_records_nothing(self):
+        rec = make_record(lanes=1)
+        r2t = FakeReqToTokenPool().req_to_token
+        a, b = decoded_req(10, 3, 0), decoded_req(10, 1, 1)
+        rec.start([a])
+        self.assertEqual(a.attn_record_lane, 0)
+        rec.finish(a, r2t)  # not finished: retracted
+        self.assertEqual((a.attn_record_lane, rec.free_lanes), (-2, [0]))
+        self.assertEqual(int(rec.lane_of[0]), -1)
+        a.fill_ids = a.origin_input_ids + a.output_ids  # its prefill again
+        rec.start([a])
+        self.assertEqual((a.attn_record_lane, int(rec.lane_of[0])), (-2, -1))
+        rec.start([b])
+        self.assertEqual(b.attn_record_lane, 0)
+        a.finished_reason = FINISH_LENGTH(3)
+        rec.finish(a, r2t)
+        self.assertEqual((a.attn_record_lane, rec.free_lanes), (-2, []))
+        b.finished_reason = FINISH_LENGTH(1)
+        rec.finish(b, r2t)  # one sampled token: no reader
+        self.assertTrue(bool(rec.slot_score.isnan().all()))
+        self.assertEqual((b.attn_record_lane, rec.free_lanes), (-1, [0]))
+        c = decoded_req(10, 1, 2)
+        rec.start([c])
+        self.assertEqual(c.attn_record_lane, 0)
+
+    def test_a_request_without_a_lane_that_is_retracted_never_records(self):
+        rec = make_record(lanes=1)
+        r2t = FakeReqToTokenPool().req_to_token
+        holder, victim = decoded_req(10, 3, 0), decoded_req(10, 3, 1)
+        rec.start([holder, victim])
+        self.assertEqual((victim.attn_record_lane, rec.no_lane), (-3, 1))
+        rec.start([victim])  # its next chunk: still none, counted once
+        self.assertEqual(rec.no_lane, 1)
+        rec.finish(victim, r2t)  # retracted
+        self.assertEqual(victim.attn_record_lane, -2)
+        holder.finished_reason = FINISH_LENGTH(3)
+        rec.finish(holder, r2t)
+        self.assertEqual((rec.free_lanes, int(rec.lane_of[0])), ([0], -1))
+        victim.fill_ids = victim.origin_input_ids + victim.output_ids  # its prefill again
+        rec.start([victim])
+        self.assertEqual((victim.attn_record_lane, rec.free_lanes), (-2, [0]))
+        self.assertEqual(int(rec.lane_of[1]), -1)
+
+    def test_a_waiting_request_that_gets_a_lane_leaves_the_count(self):
+        rec = make_record(lanes=1)
+        holder, waiter = decoded_req(10, 3, 0), decoded_req(10, 3, 1)
+        rec.start([holder, waiter])
+        self.assertEqual(rec.no_lane, 1)
+        holder.finished_reason = FINISH_LENGTH(3)
+        rec.finish(holder, FakeReqToTokenPool().req_to_token)
+        rec.start([waiter])  # its next chunk
+        self.assertEqual((waiter.attn_record_lane, rec.no_lane, int(rec.lane_of[1])), (0, 0, 0))
+
+    def test_fresh_slots_are_unread_from_their_allocation(self):
+        from sglang.srt.mem_cache.common import alloc_token_slots
+
+        rec = make_record()
+        rec.slot_score[:] = 1.0
+        nxt = iter([torch.arange(40, 44), torch.arange(60, 63)])
+        tree_cache = SimpleNamespace(
+            is_chunk_cache=lambda: True,
+            token_to_kv_pool_allocator=SimpleNamespace(alloc=lambda n: next(nxt)),
+            attn_record=rec,
+        )
+        alloc_token_slots(tree_cache, 4)
+        Req._alloc_sub_context_slots(tree_cache, 3)
+        self.assertEqual(
+            rec.slot_score.isnan().nonzero().flatten().tolist(), [40, 41, 42, 43, 60, 61, 62]
+        )
+
+    def test_both_copy_paths_get_unread_slots(self):
+        rec = make_record()
+        rec.slot_score[:] = 1.0
+        nxt = iter([torch.arange(40, 44), torch.arange(60, 63)])
+        rotator = SimpleNamespace(
+            can_rotate=lambda delta: True,
+            rotate_into=lambda dst, src, delta: None,
+            copy_into=lambda dst, src: None,
+        )
+        tree_cache = SimpleNamespace(
+            token_to_kv_pool_allocator=SimpleNamespace(alloc=lambda n: next(nxt)),
+            kv_rotator=rotator,
+            attn_record=rec,
+        )
+        req = decoded_req(10, 0)
+        req.sub_context_rotated_slots = None
+        req._copy_sub_context_run(tree_cache, torch.arange(4), 0)
+        req._copy_sub_context_run(tree_cache, torch.arange(3), 5)
+        self.assertEqual(
+            rec.slot_score.isnan().nonzero().flatten().tolist(), [40, 41, 42, 43, 60, 61, 62]
+        )
+
+    def test_a_document_block_and_a_one_token_request_get_no_lane(self):
+        rec = make_record(lanes=2)
+        doc, one, two = (decoded_req(10, 0, i) for i in range(3))
+        doc.doc_block = True
+        one.sampling_params.max_new_tokens = 1
+        two.sampling_params.max_new_tokens = 2
+        rec.lane_of[:] = 1  # rows a request held before
+        rec.start([doc, one, two])
+        self.assertEqual(
+            [r.attn_record_lane for r in (doc, one, two)], [-1, -1, 0]
+        )
+        self.assertEqual(rec.lane_of[:3].tolist(), [-1, -1, 0])
+        self.assertEqual((rec.no_lane, rec.free_lanes), (0, [1]))
+
+    def test_the_attention_hooks_store_a_decode_only(self):
+        from sglang.srt.layers.radix_attention import RadixAttention
+
+        model = torch.nn.ModuleList(
+            RadixAttention(NUM_HEADS, HEAD_DIM, 0.5, NUM_HEADS, layer_id=i)
+            for i in range(NUM_LAYERS)
+        )
+        rec = make_record(lanes=1, readers=4)
+        hooks = rec.attach(model)
+        self.assertEqual(len(hooks), len(REC_LAYERS))
+        self.assertEqual(rec.scaling, {layer: 0.5 for layer in REC_LAYERS})
+        req = decoded_req(10, 3, 1)
+        rec.start([req])
+        backend = SimpleNamespace(forward=lambda q, *_a, **_k: torch.zeros_like(q))
+        q = torch.arange(1, 1 + NUM_HEADS * HEAD_DIM, dtype=DTYPE)[None]
+        kv = torch.zeros(1, NUM_HEADS * HEAD_DIM, dtype=DTYPE)
+        extend = SimpleNamespace(
+            forward_mode=SimpleNamespace(is_decode=lambda: False, is_extend=lambda: False),
+            attn_backend=backend,
+        )
+        rec.slot_score[:] = 1.0
+        model[REC_LAYERS[0]](q, kv, kv, extend)
+        self.assertEqual(int((rec.queries != 0).sum()), 0)
+        fb = decode_batch([1], [11], [40])
+        fb.forward_mode.is_extend = lambda: False
+        fb.attn_backend = backend
+        model[REC_LAYERS[0]](q, kv, kv, fb)  # positional forward_batch
+        model[REC_LAYERS[1]](q, kv, kv, forward_batch=fb)
+        model[1](q, kv, kv, fb)  # not a score layer
+        want = q.reshape(NUM_HEADS, HEAD_DIM)
+        for k in range(len(REC_LAYERS)):
+            torch.testing.assert_close(rec.queries[0, 1, k], want, rtol=0, atol=0)
+        self.assertEqual(int((rec.queries != 0).sum()), 2 * NUM_HEADS * HEAD_DIM)
+        self.assertEqual(rec.slot_score.isnan().nonzero().flatten().tolist(), [40])
+
+    def record_batch(self, rec):
+        """``attn_batch`` with each copied run's source slots, 700 on, scored in rec."""
+        reqs = attn_batch()
+        src0 = 700
+        for req in reqs:
+            sources = []
+            for start, end, _slots in req.sub_context_layout:
+                if start < req.sub_context_exact_len:
+                    sources.append(None)
+                    continue
+                sources.append(torch.arange(src0, src0 + end - start))
+                src0 += end - start
+            req.sub_context_layout_sources = sources
+        g = torch.Generator().manual_seed(5)
+        rec.slot_score[700:src0] = torch.rand(src0 - 700, generator=g, dtype=torch.float32)
+        rec.slot_score[703] = float("nan")
+        rec.slot_score[730] = float("nan")
+        return reqs
+
+    def test_the_plan_ranks_each_reused_row_by_its_source_slot(self):
+        rec = make_record()
+        reqs = self.record_batch(rec)
+        sc_batch, out_cache_loc = lay_out(reqs)
+        sc_batch.tree_cache = SimpleNamespace(attn_record=rec)
+        plan = build_plan(sc_batch, out_cache_loc, [0.25], 1)
+        # Sources were numbered in layout order, 700 on, as the reused rows are.
+        want = torch.nan_to_num(rec.slot_score[700:754], nan=0.0)
+        torch.testing.assert_close(plan.recorded_score, want, rtol=0, atol=0)
+        self.assertEqual(len(plan.recorded_score), len(plan.reused_rows))
+        self.assertEqual([r.attn_record_sources for r in reqs], [30, 24])
+        self.assertEqual([int(r.attn_record_unread) for r in reqs], [1, 1])
+
+    def test_the_prefill_runs_no_first_pass_and_equals_a_handed_score(self):
+        rec = make_record()
+        with mock.patch.multiple(
+            subctx_config, TOPK_SCORE="attn-dec", ATTN_DECODE=True
+        ), mock.patch.object(
+            FakeRunner, "_subctx_attn_score", side_effect=AssertionError("first pass")
+        ):
+            sc = Scenario(
+                self.record_batch(rec), [0.25], 1,
+                tree_cache=SimpleNamespace(attn_record=rec),
+            )
+        self.assertIs(sc.plan.external_score, sc.plan.recorded_score)
+        handed = Scenario(
+            self.record_batch(make_record()), [0.25], 1,
+            external_score=sc.plan.recorded_score.clone(),
+        )
+        self.assertEqual(sc.running[NUM_LAYERS - 1], handed.running[NUM_LAYERS - 1])
+        for layer in range(NUM_LAYERS):
+            torch.testing.assert_close(
+                sc.kv.k_buffer[layer], handed.kv.k_buffer[layer], rtol=0, atol=0,
+                equal_nan=True,
+            )
+        torch.testing.assert_close(sc.out, handed.out, rtol=0, atol=0)
+        score = sc.plan.recorded_score
+        last = sc.running[NUM_LAYERS - 1]
+        for i, (req, keep) in enumerate(zip(sc.reqs, sc.plan.keep_counts[0])):
+            lo, hi = sc.plan.reused_ptr[i], sc.plan.reused_ptr[i + 1]
+            pos = [sc.position_of(int(r)) for r in sc.plan.reused_rows[lo:hi]]
+            top = sorted(range(hi - lo), key=lambda j: -float(score[lo + j]))[:keep]
+            self.assertEqual({k for k in last if k[0] == req.rid}, {pos[j] for j in top})
 
 
 READERS = [7, 9, 11, 13, 15]

@@ -664,6 +664,17 @@ class Req(ReqDllmMixin):
         self.sub_context_layout: Optional[List[Tuple[int, int, torch.Tensor]]] = None
         # Parallel to the layout: whether the run sits on this request's rotated copy.
         self.sub_context_layout_ours: Optional[List[bool]] = None
+        # Parallel to the layout: the slots a copied run was copied from (None for the
+        # run over the prefix match).
+        self.sub_context_layout_sources: Optional[List[Optional[torch.Tensor]]] = None
+        # AttnRecord: this request's lane (-1: none yet, -2: never, -3: none was free),
+        # the position of its first decoded token, and of its last prefill the rows
+        # scored from a copy's source and, of them, the unread ones (a device count;
+        # None: no row).
+        self.attn_record_lane: int = -1
+        self.attn_record_start: int = 0
+        self.attn_record_sources: int = 0
+        self.attn_record_unread: Optional[torch.Tensor] = None
         # The prefix the plain match reached. The layout's run over it is exact and is
         # not scored by selective recompute.
         self.sub_context_exact_len: int = 0
@@ -1086,6 +1097,7 @@ class Req(ReqDllmMixin):
         # The layout points at the slots just freed.
         self.sub_context_layout = None
         self.sub_context_layout_ours = None
+        self.sub_context_layout_sources = None
         self.sub_context_exact_len = 0
 
     def _rotate_sub_context_block(
@@ -1100,13 +1112,25 @@ class Req(ReqDllmMixin):
         rotator = getattr(tree_cache, "kv_rotator", None)
         if rotator is None or not rotator.can_rotate(delta):
             return None
-        dst = tree_cache.token_to_kv_pool_allocator.alloc(len(src_indices))
+        dst = self._alloc_sub_context_slots(tree_cache, len(src_indices))
         if dst is None:
             return None
         rotator.rotate_into(dst, src_indices, delta)
         if self.sub_context_rotated_slots is None:
             self.sub_context_rotated_slots = []
         self.sub_context_rotated_slots.append(dst)
+        return dst
+
+    @staticmethod
+    def _alloc_sub_context_slots(
+        tree_cache: BasePrefixCache, n: int
+    ) -> Optional[torch.Tensor]:
+        """``n`` fresh KV slots, marked unread in the tree cache's ``attn_record`` if it
+        has one; None when the pool is full."""
+        dst = tree_cache.token_to_kv_pool_allocator.alloc(n)
+        record = getattr(tree_cache, "attn_record", None)
+        if dst is not None and record is not None:
+            record.mark_unread(dst)
         return dst
 
     def _copy_sub_context_run(
@@ -1123,7 +1147,7 @@ class Req(ReqDllmMixin):
         rotator = getattr(tree_cache, "kv_rotator", None)
         if rotator is None:
             return None
-        dst = tree_cache.token_to_kv_pool_allocator.alloc(len(src_indices))
+        dst = self._alloc_sub_context_slots(tree_cache, len(src_indices))
         if dst is None:
             return None
         rotator.copy_into(dst, src_indices)
@@ -1174,6 +1198,18 @@ class Req(ReqDllmMixin):
     def sub_context_reused_slots(self) -> List[torch.Tensor]:
         """The cache rows behind ``sub_context_reused_positions``, in the same order."""
         return [slots for _start, _end, slots, _ours in self._scored_runs()]
+
+    def sub_context_run_sources(self) -> List[torch.Tensor]:
+        """The slots each scored run was copied from, in ``_scored_runs`` order. Empty
+        without a sparse layout."""
+        if self.sub_context_layout is None:
+            return []
+        sources = self.sub_context_layout_sources or [None] * len(self.sub_context_layout)
+        return [
+            src
+            for (start, _end, _slots), src in zip(self.sub_context_layout, sources)
+            if start >= self.sub_context_exact_len
+        ]
 
     def sub_context_reused_ours(self) -> List[bool]:
         """Per scored position: whether its row is this request's rotated copy."""
@@ -1267,6 +1303,7 @@ class Req(ReqDllmMixin):
         self.release_sub_context_rotated_slots(tree_cache)
         self.sub_context_layout = None
         self.sub_context_layout_ours = None
+        self.sub_context_layout_sources = None
         self.sub_context_exact_len = 0
 
         with host_timer.record("scan_prefix"):
@@ -1373,6 +1410,7 @@ class Req(ReqDllmMixin):
                 tree_cache.dec_lock_ref(self.last_node)
             runs = []
             nodes = []
+            sources = []
             for run, src, node, delta in located:
                 dst = self._copy_sub_context_run(tree_cache, src, delta)
                 if dst is None:
@@ -1389,6 +1427,7 @@ class Req(ReqDllmMixin):
                     doc_heads += doc_head[run]
                 runs.append((run.start, run.end, dst))
                 nodes.append(node)
+                sources.append(src)
         self.sub_context_match_nodes = nodes or None
 
         if runs:
@@ -1397,6 +1436,7 @@ class Req(ReqDllmMixin):
             self.sub_context_layout_ours = ([False] if exact else []) + [True] * len(
                 runs
             )
+            self.sub_context_layout_sources = ([None] if exact else []) + sources
             self.sub_context_exact_len = exact
             self.prefix_indices = torch.cat([slots for _s, _e, slots in layout])
             if not self._sub_context_layout_fits_one_pass():

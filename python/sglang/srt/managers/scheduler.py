@@ -778,6 +778,8 @@ class Scheduler(
         """
         from sglang.srt.mem_cache.subctx_index import SubContextIndex
         from sglang.srt.utils.subctx_config import (
+            ATTN_DEC_READERS,
+            ATTN_DECODE,
             ATTN_READERS,
             CHAT_THINK_READERS,
             MIN_CHUNK_TOKENS,
@@ -827,8 +829,18 @@ class Scheduler(
             ranking = (
                 f", ranked by the attention of {readers} computed tokens at layers "
                 f"{score_layers[0]}-{score_layers[-1]}"
-                + (", of chat requests the previous <think>" if CHAT_THINK_READERS else "")
+                + (
+                    ", of chat requests the previous <think>, else the first user message"
+                    if CHAT_THINK_READERS
+                    else ""
+                )
             )
+            if ATTN_DECODE:
+                ranking = (
+                    ", ranked by the attention their source got from the first "
+                    f"{ATTN_DEC_READERS} tokens of the first reply decoded after it, at "
+                    f"layers {score_layers[0]}-{score_layers[-1]}"
+                )
         logger.info(
             "Sub-context index ENABLED (min chunk %d tokens, requests stored as prefix "
             "chains)%s",
@@ -879,6 +891,10 @@ class Scheduler(
         if self.device == "cuda" and self.enable_overlap:
             # Under overlap the forward runs on its own stream; copies follow it there.
             self.tree_cache.kv_rotator.launch_stream = self.forward_stream
+        attn_record = model_runner.subctx_attn_record
+        if attn_record is not None:
+            self.tree_cache.attn_record = attn_record
+            attn_record.log_unread = not self.enable_overlap
         logger.info(
             "Sub-context KV rotation ENABLED (max delta %d%s)",
             self.tree_cache.kv_rotator.max_delta,
@@ -2478,6 +2494,9 @@ class Scheduler(
             current_time = time.perf_counter()
             for req in batch.reqs:
                 req.time_stats.prefill_start_time_host = current_time
+            attn_record = getattr(self.tree_cache, "attn_record", None)
+            if attn_record is not None:
+                attn_record.start(batch.reqs)
 
         # Place holder handling for pd-disagg decode event loop
         if batch.forward_mode.is_prebuilt():

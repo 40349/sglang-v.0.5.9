@@ -524,6 +524,43 @@ class OpenAIServingChat(OpenAIServingBase):
             )
         return out or None
 
+    def _chat_readers(self, prompt_ids: List[int]) -> Optional[List[int]]:
+        """The attn_readers of a chat request: its previous <think>, else its first
+        user message. None without either."""
+        return self._previous_think(prompt_ids) or self._first_user_message(prompt_ids)
+
+    def _message_role(self, ids: List[int], a: int, b: int) -> tuple:
+        """Role of the message whose start token is ``ids[a]``, the next one at ``b``,
+        and the position of its first content token. The role line is a few tokens, up
+        to the first newline."""
+        tokenizer = self.tokenizer_manager.tokenizer
+        head = a + 1
+        while head < min(b, a + 8) and "\n" not in tokenizer.decode(ids[a + 1 : head + 1]):
+            head += 1
+        return tokenizer.decode(ids[a + 1 : head + 1]).strip(), head + 1
+
+    def _first_user_message(self, prompt_ids: List[int]) -> Optional[List[int]]:
+        """The content of the first user message in ``prompt_ids``, to its <|im_end|>.
+        Its last ``chunked_prefill_size`` tokens when longer. None without one."""
+        marker = self._message_start_token()
+        if marker is None:
+            return None
+        ids = prompt_ids if isinstance(prompt_ids, list) else list(prompt_ids)
+        end_id = self.tokenizer_manager.tokenizer.get_added_vocab().get("<|im_end|>")
+        starts = [i for i, t in enumerate(ids) if t == marker]
+        for a, b in zip(starts, starts[1:] + [len(ids)]):
+            role, first = self._message_role(ids, a, b)
+            if role != "user":
+                continue
+            body = ids[first:b]
+            if end_id in body:
+                body = body[: body.index(end_id)]
+            limit = self.tokenizer_manager.server_args.chunked_prefill_size
+            if limit and limit > 0:
+                body = body[-limit:]
+            return body or None
+        return None
+
     def _previous_think(self, prompt_ids: List[int]) -> Optional[List[int]]:
         """The last <think> body of the last assistant message with content in
         ``prompt_ids``: the tokens between <think> and </think>, to the message's end
@@ -542,12 +579,8 @@ class OpenAIServingChat(OpenAIServingBase):
         for a in range(len(ids) - 1, -1, -1):
             if ids[a] != marker:
                 continue
-            # The role line: a few tokens, up to the first newline.
-            head = a + 1
-            while head < min(b, a + 8) and "\n" not in tokenizer.decode(ids[a + 1 : head + 1]):
-                head += 1
-            role = tokenizer.decode(ids[a + 1 : head + 1]).strip()
-            body = ids[head + 1 : b]
+            role, first = self._message_role(ids, a, b)
+            body = ids[first:b]
             last, b = b == len(ids), a
             if end_id in body:
                 body = body[: body.index(end_id)]
@@ -728,7 +761,7 @@ class OpenAIServingChat(OpenAIServingBase):
                         openai_compatible_messages, prompt_ids, request.doc_spans
                     )
                 if sub_context_ends is not None and CHAT_THINK_READERS:
-                    attn_readers = self._previous_think(prompt_ids)
+                    attn_readers = self._chat_readers(prompt_ids)
 
         stop = request.stop
         image_data = image_data if image_data else None

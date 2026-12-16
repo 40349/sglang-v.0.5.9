@@ -31,8 +31,10 @@
 # attention the computed tokens give them at layers ATTN_LAYERS instead of by key change,
 # +attnN by that of the last N computed tokens, read from a first pass that recomputes
 # none of them: cdc@0.15+attn, cdc@0.15+attn16. +attn-think by that of the previous
-# <think>, read again after the prompt's end in that pass (chat requests; one without it
-# as +attn): cdc@0.15+attn-think.
+# <think>, else of the first user message, read again after the prompt's end in that pass
+# (chat requests; one without either as +attn): cdc@0.15+attn-think. +attn-dec by the
+# attention their source got from the first 1024 tokens of the first reply decoded after
+# it, recorded during that decode, with no first pass: cdc@0.15+attn-dec.
 #
 # DOCS=isolated (any arm but off) computes each document a request marks (doc_spans)
 # alone, from position 0, and reuses that copy rotated into place; the arm's recompute
@@ -185,17 +187,17 @@ case "$NAME" in
   *) echo "REFUSING: unknown ARM='$ARM'; want off, cdc or cdc@ratio"; exit 1 ;;
 esac
 SCORE=
-if [[ "$TAIL" =~ ^attn([1-9][0-9]*|-think)?$ ]]; then
+if [[ "$TAIL" =~ ^attn([1-9][0-9]*|-think|-dec)?$ ]]; then
   SCORE=$TAIL
   TAIL=
   awk -v rs="$RATIO" 'BEGIN { exit !(rs !~ /,/ && rs > 0) }' || {
-    echo "REFUSING: ARM=$ARM: want cdc@ratio+attn, +attnN or +attn-think, one ratio in (0, 1]"
+    echo "REFUSING: ARM=$ARM: want cdc@ratio+attn, +attnN, +attn-think or +attn-dec, one ratio in (0, 1]"
     exit 1; }
 fi
 if [ -n "$TAIL" ]; then
   [[ "$TAIL" =~ ^(tail|last)[1-9][0-9]*$ ]] && awk -v rs="$RATIO" \
       'BEGIN { split(rs, r, ","); exit !(r[1] > 0 && r[1] < 1) }' || {
-    echo "REFUSING: ARM=$ARM: want cdc@ratio+tailN, cdc@ratio+lastN (ratio in (0, 1)), cdc@ratio+attn[N] or cdc@ratio+attn-think"
+    echo "REFUSING: ARM=$ARM: want cdc@ratio+tailN, cdc@ratio+lastN (ratio in (0, 1)), cdc@ratio+attn[N], +attn-think or +attn-dec"
     exit 1; }
 fi
 if [ -n "${ATTN_LAYERS:-}" ]; then
@@ -212,6 +214,9 @@ if [ "$BASE" != "$NAME" ]; then
 fi
 if [ -n "$DOCS" ] && [ "$NAME" = off ]; then
   echo "REFUSING: DOCS=$DOCS needs the split; ARM=off has none"; exit 1
+fi
+if [ -n "$DOCS" ] && [ "$SCORE" = attn-dec ]; then
+  echo "REFUSING: ARM=$ARM reads a document's score at its copy computed alone, which no reply reads; unset DOCS"; exit 1
 fi
 TAG=$NAME
 if awk -v rs="$RATIO" 'BEGIN { split(rs, r, ","); exit !(r[1] > 0) }'; then

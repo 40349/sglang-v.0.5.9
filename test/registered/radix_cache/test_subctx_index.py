@@ -435,9 +435,9 @@ class TestCdcSplit(unittest.TestCase):
         _, full = self.split([others[0], others[1], passage, others[2]])
         self.assertTrue(set(own) <= {tuple(s) for s in full})
 
-    def think(self, messages, limit=8192, opening=""):
-        """``_previous_think`` of the rendered ``messages``, decoded; ``opening`` ends the
-        generation prompt."""
+    def think(self, messages, limit=8192, opening="", method="_previous_think"):
+        """``method`` (``_previous_think`` by default) of the rendered ``messages``,
+        decoded; ``opening`` ends the generation prompt."""
         ids = self.tok.apply_chat_template(
             messages,
             tokenize=False,
@@ -452,8 +452,33 @@ class TestCdcSplit(unittest.TestCase):
         )
         chat._message_start_probed = False
         chat._message_start_id = None
-        got = chat._previous_think(ids)
+        got = getattr(chat, method)(ids)
         return None if got is None else self.tok.decode(got)
+
+    def test_chat_readers_fall_back_to_the_first_user_message(self):
+        system = {"role": "system", "content": "be brief"}
+        user = {"role": "user", "content": "the question"}
+        tool = {"role": "user", "content": "a tool result"}
+        one = {"role": "assistant", "content": "<think>\nfirst\n</think>\ncall 1"}
+        bare = {"role": "assistant", "content": "no tags"}
+        readers = lambda msgs, **kw: self.think(msgs, method="_chat_readers", **kw)
+        self.assertEqual(readers([system, user, one, tool]), "\nfirst\n")
+        self.assertEqual(readers([system, user]), "the question")
+        self.assertEqual(readers([system, user, bare, tool]), "the question")
+        self.assertEqual(readers([system, user, one, tool], opening="<think>\n"), "\nfirst\n")
+        self.assertIsNone(readers([system]))
+        self.assertEqual(
+            self.think([system, user, one, tool], method="_first_user_message"),
+            "the question",
+        )
+
+    def test_first_user_message_keeps_its_last_tokens_over_the_limit(self):
+        words = self.text(50)
+        got = self.think(
+            [{"role": "user", "content": words}], limit=10, method="_first_user_message"
+        )
+        self.assertEqual(len(self.tok.encode(got, add_special_tokens=False)), 10)
+        self.assertTrue(words.endswith(got))
 
     def test_previous_think_is_the_last_assistant_messages(self):
         user = {"role": "user", "content": "q <think>not this</think>"}

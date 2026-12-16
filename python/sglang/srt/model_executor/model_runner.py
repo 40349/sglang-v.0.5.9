@@ -604,11 +604,18 @@ class ModelRunner(ModelRunnerKVCacheMixin):
         # Init routed experts capturer
         self.init_routed_experts_capturer()
 
+        self.subctx_attn_record = None
         if self.device == "cuda" or self.device == "musa":
             self.init_cublas()
             self.init_attention_backend()
             self.kernel_warmup()
+            self.init_subctx_attn_record()
             self.init_device_graphs()
+        elif subctx_config.ATTN_DECODE and not subctx_config.DISABLE_SUBCONTEXT:
+            raise ValueError(
+                f"SGLANG_SUBCTX_TOPK_SCORE=attn-dec records decode queries on cuda or "
+                f"musa only, not {self.device}"
+            )
         elif self.device in ["npu", "cpu"]:
             self.init_attention_backend()
             self.init_device_graphs()
@@ -2118,6 +2125,55 @@ class ModelRunner(ModelRunnerKVCacheMixin):
         with torch.inference_mode(), run_ctx or empty_context():
             run_once()
 
+    def init_subctx_attn_record(self) -> None:
+        """With SGLANG_SUBCTX_TOPK_SCORE=attn-dec: the ``AttnRecord`` and its decode
+        hooks, before any graph is captured."""
+        if not subctx_config.ATTN_DECODE or subctx_config.DISABLE_SUBCONTEXT:
+            return
+        from sglang.srt.layers.radix_attention import RadixAttention
+        from sglang.srt.mem_cache.subctx_blend import AttnRecord
+
+        layers = list(
+            subctx_config.attn_score_layers(self.model_config.num_hidden_layers)
+        )
+        attn = next(
+            (
+                m
+                for m in self.model.modules()
+                if isinstance(m, RadixAttention) and m.layer_id == layers[0]
+            ),
+            None,
+        )
+        if attn is None:
+            raise ValueError(
+                f"SGLANG_SUBCTX_TOPK_SCORE=attn-dec records the queries of layers "
+                f"{layers[0]}-{layers[-1]}, and {type(self.model).__name__} has no "
+                f"attention module for layer {layers[0]}"
+            )
+        pool = self.token_to_kv_pool
+        record = AttnRecord(
+            num_slots=pool.get_key_buffer(layers[0]).shape[0],
+            num_req_slots=self.req_to_token_pool.req_to_token.shape[0],
+            layers=layers,
+            heads=attn.tp_q_head_num,
+            head_dim=attn.qk_head_dim,
+            lanes=subctx_config.ATTN_DEC_LANES,
+            readers=subctx_config.ATTN_DEC_READERS,
+            key_buffer=pool.get_key_buffer,
+            dtype=self.dtype,
+            device=self.device,
+        )
+        record.attach(self.model)
+        self.subctx_attn_record = record
+        logger.info(
+            "subctx attn record: layers %d-%d, %d lanes x %d decoded tokens, %.2f GB",
+            layers[0],
+            layers[-1],
+            subctx_config.ATTN_DEC_LANES,
+            subctx_config.ATTN_DEC_READERS,
+            record.bytes / 1e9,
+        )
+
     def init_device_graphs(self):
         """Capture device graphs."""
         self.graph_runner = None
@@ -2344,7 +2400,9 @@ class ModelRunner(ModelRunnerKVCacheMixin):
             if forward_batch.return_logprob
             else None
         )
-        if subctx_config.TOPK_SCORE:
+        if subctx_config.ATTN_DECODE:
+            plan.external_score = plan.recorded_score
+        elif subctx_config.TOPK_SCORE:
             plan.external_score = self._subctx_attn_score(forward_batch, plan, **kwargs)
 
         start = self._subctx_blend_probe(forward_batch, plan, **kwargs)
@@ -2544,6 +2602,12 @@ class ModelRunner(ModelRunnerKVCacheMixin):
             kwargs["input_embeds"] = forward_batch.input_embeds.bfloat16()
         if not self.is_generation:
             kwargs["get_embedding"] = True
+
+        if self.subctx_attn_record is not None:
+            plan = forward_batch.subctx_blend_plan
+            self.subctx_attn_record.mark_unread(
+                plan.probe_cache_loc if plan is not None else forward_batch.out_cache_loc
+            )
 
         if forward_batch.subctx_blend_plan is not None:
             # No graph: piecewise CUDA graphs and torch.compile are refused at launch.

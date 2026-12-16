@@ -264,6 +264,10 @@ def alloc_token_slots(
             tree_cache.pretty_print()
         raise RuntimeError(error_msg)
 
+    attn_record = getattr(tree_cache, "attn_record", None)
+    if attn_record is not None:
+        attn_record.mark_unread(out_cache_loc)
+
     return (out_cache_loc, state) if backup_state else out_cache_loc
 
 
@@ -444,7 +448,7 @@ def alloc_for_extend(
                 TOPK_LAYER,
                 record_reqs=bool(subctx_config.KV_DEV_OUT),
             )
-            if subctx_config.TOPK_SCORE:
+            if subctx_config.TOPK_SCORE and not subctx_config.ATTN_DECODE:
                 from sglang.srt.mem_cache.subctx_blend import take_probe_slots
 
                 def evict_and_alloc(n):
@@ -566,6 +570,10 @@ def release_kv_cache(req: Req, tree_cache: BasePrefixCache, is_insert: bool = Tr
         from sglang.srt.utils.subctx_kv_dev import record
 
         record(req, tree_cache)
+
+    attn_record = getattr(tree_cache, "attn_record", None)
+    if attn_record is not None:
+        attn_record.finish(req, tree_cache.req_to_token_pool.req_to_token)
 
     tree_cache.cache_finished_req(req, is_insert=is_insert)
 

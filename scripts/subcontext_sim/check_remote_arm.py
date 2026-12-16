@@ -4,7 +4,7 @@ Reads the ``sub_context`` block of ``/server_info`` (absent on a server not runn
 this fork). Exits non-zero with the reason on any mismatch.
 
 Usage:
-    check_remote_arm.py URL --arm off|cdc[@ratio[,ratio...]][+tailN|+lastN|+attn[N]|+attn-think] [--audit B]
+    check_remote_arm.py URL --arm off|cdc[@ratio[,ratio...]][+tailN|+lastN|+attn[N]|+attn-think|+attn-dec] [--audit B]
 """
 
 from __future__ import annotations
@@ -31,7 +31,7 @@ def main() -> int:
         "--arm",
         required=True,
         help="an arm as sglang_server.sh takes it: off, cdc, cdc@ratio[,ratio...], "
-        "optionally followed by +tailN, +lastN, +attn[N] or +attn-think",
+        "optionally followed by +tailN, +lastN, +attn[N], +attn-think or +attn-dec",
     )
     ap.add_argument(
         "--audit",
@@ -48,16 +48,17 @@ def main() -> int:
         or (ratio and name != "cdc")
         or (plus and not suffix)
         or (suffix and not ratio)
-        or (suffix and not re.fullmatch(r"(tail|last)[1-9][0-9]*|attn([1-9][0-9]*|-think)?", suffix))
+        or (suffix and not re.fullmatch(r"(tail|last)[1-9][0-9]*|attn([1-9][0-9]*|-think|-dec)?", suffix))
     ):
         ap.error(
             f"unknown arm {args.arm!r}; want off, cdc, cdc@ratio or "
-            "cdc@ratio+tailN / +lastN / +attn[N] / +attn-think"
+            "cdc@ratio+tailN / +lastN / +attn[N] / +attn-think / +attn-dec"
         )
     want_split = name == "cdc"
     want_ratios = _ratios(ratio or "0")
-    # sglang_server.sh exports +attn[N] and +attn-think as SGLANG_SUBCTX_TOPK_SCORE, the others as
-    # SGLANG_SUBCTX_TOPK_TAIL; /server_info reports them as topk_score / topk_tail.
+    # sglang_server.sh exports +attn[N], +attn-think and +attn-dec as
+    # SGLANG_SUBCTX_TOPK_SCORE, the others as SGLANG_SUBCTX_TOPK_TAIL; /server_info
+    # reports them as topk_score / topk_tail.
     want_score = suffix if suffix.startswith("attn") else ""
     want_tail = "" if want_score else suffix
 
