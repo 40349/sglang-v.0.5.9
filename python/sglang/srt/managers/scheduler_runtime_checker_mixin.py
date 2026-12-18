@@ -207,11 +207,20 @@ class SchedulerRuntimeCheckerMixin:
         ):
             uncached_size += self._get_batch_uncached_size(self.running_batch)
 
+        # Sub-context probe rows' KV slots of batches whose results are not processed yet.
+        probe_size = sum(
+            len(result.subctx_probe_slots)
+            for _, result in getattr(self, "result_queue", ())
+            if getattr(result, "subctx_probe_slots", None) is not None
+        )
+
         if envs.SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_BUSY.get() > 1:
-            log_msg = f"[Mem Check (BUSY)] {available_size=}, {evictable_size=}, {protected_size=}, {uncached_size=}"
+            log_msg = f"[Mem Check (BUSY)] {available_size=}, {evictable_size=}, {protected_size=}, {uncached_size=}, {probe_size=}"
             logger.info(log_msg)
 
-        total_tokens = available_size + evictable_size + protected_size + uncached_size
+        total_tokens = (
+            available_size + evictable_size + protected_size + uncached_size + probe_size
+        )
         assert (
             total_tokens == self.max_total_num_tokens
         ), f"Mem Leak Detected! {total_tokens=} vs {self.max_total_num_tokens=}"

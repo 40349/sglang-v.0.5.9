@@ -2575,12 +2575,17 @@ class ModelRunner(ModelRunnerKVCacheMixin):
         )
         forward_batch.seq_lens_sum = sum(lens)
         self._set_extend_lens(forward_batch, list(score.probe_counts))
-        shared = self.attn_backend.req_to_token
-        self.attn_backend.req_to_token = table
+        from sglang.srt.layers.attention.hybrid_attn_backend import HybridAttnBackend
+
+        backend = self.attn_backend
+        if isinstance(backend, HybridAttnBackend):
+            backend = backend._select_backend(forward_batch.forward_mode)
+        shared = backend.req_to_token
+        backend.req_to_token = table
         try:
             self.attn_backend.init_forward_metadata(forward_batch)
         finally:
-            self.attn_backend.req_to_token = shared
+            backend.req_to_token = shared
         forward_batch.hidden_states = None
         forward_batch.residual = None
         self.model.forward_split_prefill(
