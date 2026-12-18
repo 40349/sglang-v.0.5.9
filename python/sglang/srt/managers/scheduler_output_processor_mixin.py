@@ -1123,8 +1123,12 @@ class SchedulerOutputProcessorMixin:
                 if req.customized_info is not None:
                     for k, v in req.customized_info.items():
                         if k not in customized_info:
-                            customized_info[k] = []
+                            customized_info[k] = [[] for _ in range(len(rids) - 1)]
                         customized_info[k].append(v[send_token_offset:])
+                # One entry per output request: [] for a request without the key.
+                for v in customized_info.values():
+                    if len(v) < len(rids):
+                        v.append([])
 
             if (
                 req.finished()
